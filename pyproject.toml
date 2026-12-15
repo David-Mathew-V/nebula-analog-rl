@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nebula-analog-rl"
+version = "0.1.0"
+description = "Reinforcement-learning framework for automated analog equaliser design (CTLE + 1-tap DFE, PCIe Gen2, 130 nm)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+# Reinforcement learning. Everything except training runs without these.
+rl = [
+    "gymnasium>=0.29",
+    "stable-baselines3>=2.3",
+    "torch>=2.1",
+    "tensorboard>=2.14",
+]
+# YAML spec sheets, PySpice bindings, LLM front end.
+extras = [
+    "PyYAML>=6.0",
+    "PySpice>=1.5",
+    "anthropic>=0.40",
+]
+dev = [
+    "pytest>=7.4",
+    "pytest-cov>=4.1",
+    "ruff>=0.6",
+]
+all = [
+    "nebula-analog-rl[rl,extras,dev]",
+]
+
+[project.scripts]
+nebula = "nebula.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["nebula*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::RuntimeWarning"]
+
+[tool.ruff]
+line-length = 96
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["B008", "E741"]

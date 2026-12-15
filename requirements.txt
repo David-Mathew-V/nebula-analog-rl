@@ -1,0 +1,20 @@
+# Core -- everything except RL training works with just this.
+numpy>=1.24
+
+# --- Reinforcement learning (needed for `nebula train` / `nebula infer`) ----
+gymnasium>=0.29
+stable-baselines3>=2.3
+# Use the CPU wheel so pip does not pull NVIDIA CUDA runtime packages.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.9.1+cpu
+tensorboard>=2.14
+
+# --- Optional -------------------------------------------------------------
+PyYAML>=6.0          # YAML spec sheets
+PySpice>=1.5         # alternative ngspice binding (shared-library mode)
+anthropic>=0.40      # LLM spec parsing and design narration
+
+# --- Development ----------------------------------------------------------
+pytest>=7.4
+pytest-cov>=4.1
+ruff>=0.6

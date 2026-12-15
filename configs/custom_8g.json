@@ -1,0 +1,35 @@
+{
+  "name": "custom_8g_low_power",
+  "operating": {
+    "data_rate": 8.0e9,
+    "vdd": 1.2,
+    "temp": 27.0,
+    "tx_swing_vppd": 0.8,
+    "cload": 5e-14,
+    "csource": 3e-14,
+    "hd3_test_freq": 1.0e8,
+    "hd3_test_amp": 0.1,
+    "noise_f_lo": 1.0e7,
+    "noise_f_hi": 8.0e9,
+    "channel_length_in": 12.0,
+    "ber_target": 1e-12
+  },
+  "specs": [
+    {"name":"peaking_db","kind":"range","lo":6.0,"hi":16.0,"units":"dB","weight":1.0,"critical":true,
+     "description":"HF boost, deeper for a 12 inch channel"},
+    {"name":"fpeak","kind":"range","lo":2.5e9,"hi":4.5e9,"units":"Hz","weight":1.0,"critical":true,
+     "description":"Peaking near the 4 GHz Nyquist"},
+    {"name":"hd3_db","kind":"max","hi":-32.0,"units":"dBc","weight":1.2,"critical":true,
+     "description":"3rd harmonic distortion"},
+    {"name":"noise_rms","kind":"max","hi":0.0012,"units":"Vrms","weight":1.2,"critical":true,
+     "description":"Input-referred noise, 10 MHz - 8 GHz"},
+    {"name":"power","kind":"max","hi":0.008,"units":"W","weight":1.5,"critical":true,
+     "description":"Tight mobile power budget"},
+    {"name":"area","kind":"max","hi":3.0e-8,"units":"m^2","weight":1.0,"critical":true,
+     "description":"Active + passive silicon area"},
+    {"name":"eye_h","kind":"min","lo":0.35,"units":"UI","weight":1.0,"critical":true,
+     "description":"Horizontal eye opening"},
+    {"name":"eye_v","kind":"min","lo":0.12,"units":"V","weight":1.0,"critical":true,
+     "description":"Vertical eye opening"}
+  ]
+}

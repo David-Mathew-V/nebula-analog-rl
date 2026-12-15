@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+myenv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# generated artifacts
+runs/
+out/
+*.raw
+*.pkl
+nebula_ng_*/

@@ -1,0 +1,51 @@
+# Reference SAC configuration.
+#
+#   python -m nebula train --steps 300000 --n-envs 8 --randomize-specs
+#
+# The values below are the defaults baked into nebula.train.TrainConfig; this
+# file documents them and serves as a starting point for sweeps.
+
+algo: sac
+total_timesteps: 300000
+n_envs: 8
+seed: 0
+
+# Evaluation
+backend: surrogate      # surrogate | hybrid | ngspice
+pdk: generic130         # generic130 | sky130 | ihp130
+
+# SAC
+learning_rate: 3.0e-4
+buffer_size: 400000
+batch_size: 256
+gamma: 0.98             # episodes are <= 40 steps, so no need for 0.99+
+tau: 0.005
+learning_starts: 2000
+train_freq: 1
+gradient_steps: 1
+net_arch: [256, 256]    # actor and both critics; SAC adds the tanh squash itself
+seed_episodes: 60       # scripted expert transitions pushed into replay
+
+# Environment
+env:
+  max_steps: 40
+  action_mode: delta    # delta | absolute
+  action_rate: 0.15     # a saturated action moves 15% of a parameter's span
+  warm_start_prob: 0.35
+  best_start_prob: 0.15
+  randomize_specs: true # train a goal-conditioned policy over a family of sheets
+  corner_stage: nominal # escalates to fast -> mc -> full as the agent succeeds
+  escalate: true
+  successes_to_escalate: 8
+  reward:
+    success_bonus: 10.0
+    margin_bonus: 2.0
+    margin_cap: 0.20
+    power_bonus: 1.0
+    step_penalty: 0.05
+    invalid_penalty: -2.0
+    invalid_severity_scale: 0.3
+
+outdir: runs/sac
+save_every: 25000
+log_every: 5000
