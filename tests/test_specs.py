@@ -71,3 +71,19 @@ def test_goal_vector_is_finite_and_stable():
     g = sheet.goal_vector()
     assert len(g) == len(sheet)
     assert all(math.isfinite(v) for v in g)
+
+
+def test_goal_vector_uses_per_spec_observation_normalisation():
+    from nebula.metrics import normalise_metric
+
+    sheet = pcie_gen2_ctle()
+    g = sheet.goal_vector()
+    expected = [normalise_metric(s.name, s.target) for s in sheet]
+    assert g == pytest.approx(expected)
+    assert max(abs(v) for v in g) <= 1.0
+
+    pinned = sheet.with_setpoints({"peaking_db": 10.0, "fpeak": 2.2e9},
+                                  rel_tol=0.05)
+    assert pinned.goal_vector() == pytest.approx(
+        [normalise_metric(s.name, s.target) for s in pinned])
+    assert pinned.goal_vector() != pytest.approx(g)

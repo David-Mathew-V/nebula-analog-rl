@@ -108,12 +108,25 @@ class DesignEvaluator:
         self.stage_index = ESCALATION.index(stage)
         self._success_run = 0
 
-    def _maybe_escalate(self, success: bool) -> bool:
-        """Advance the corner ladder after a run of successes. Returns True if moved."""
+    def update_context(self, ctx: EvalContext) -> None:
+        """Retarget the backend in place, preserving calibration and caches."""
+        self.ctx = ctx
+        self.backend.update_context(ctx)
+
+    def record_episode(self, success: bool) -> bool:
+        """Advance the corner ladder after consecutive successful episodes.
+
+        Escalation is deliberately episode-level: success terminates an
+        episode immediately, so a per-evaluation counter could only increment
+        once per episode and was reset by every failed step in the next one.
+        That made the original streak practically unreachable.
+
+        Returns True when the stage moved.
+        """
         if success:
             self._success_run += 1
         else:
-            self._success_run = max(0, self._success_run - 1)
+            self._success_run = 0
         if (self._success_run >= self.successes_to_escalate
                 and self.stage_index < len(ESCALATION) - 1):
             self.stage_index += 1
@@ -167,10 +180,8 @@ class DesignEvaluator:
             setpoint_margin=self.sheet.setpoint_min_margin(nominal_dict),
             setpoint_tier=self.sheet.tracking_tier(nominal_dict),
         )
-        if escalate:
-            res_stage_moved = self._maybe_escalate(all_met)
-            if res_stage_moved:
-                res.worst.extra["escalated_to"] = self.stage
+        # ``escalate`` is retained for call-site compatibility; stage
+        # transitions are driven by ``record_episode`` at episode end.
         return res
 
     # ------------------------------------------------------------------ #

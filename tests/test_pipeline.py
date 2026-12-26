@@ -271,6 +271,131 @@ def test_calibration_ignores_absurd_ratios():
     assert cal.mul.get("power", 1.0) == 1.0
 
 
+def test_hybrid_calibration_uses_raw_surrogate_prediction(ctx):
+    """Anchors must compare SPICE against the uncalibrated surrogate."""
+    from nebula.metrics import Metrics
+    from nebula.sim.hybrid import HybridBackend
+
+    class RawSurrogate:
+        def evaluate(self, design, corner, *, calibrate=True):
+            assert calibrate is False
+            return Metrics(peaking_db=10.0, fpeak=1.0e9)
+
+    class FixedSpice:
+        def evaluate(self, design, corner):
+            return Metrics(peaking_db=8.0, fpeak=0.9e9)
+
+        def close(self):
+            return None
+
+    hb = HybridBackend(ctx, spice_every=1, ema=0.5)
+    hb.surrogate = RawSurrogate()
+    hb.spice = FixedSpice()
+    design = ctx.space.default()
+    for _ in range(80):
+        m = hb.evaluate(design, Corner())
+    assert hb.calibration.add["peaking_db"] == pytest.approx(-2.0, abs=0.05)
+    assert hb.calibration.mul["fpeak"] == pytest.approx(0.9, abs=0.01)
+    assert hb.stats()["hybrid_anchors"] == 80
+    assert m.peaking_db == pytest.approx(8.0, abs=0.05)
+
+
+def test_hybrid_anchor_schedule_counts_valid_evaluations(ctx):
+    from nebula.metrics import Metrics
+    from nebula.sim.hybrid import HybridBackend
+
+    class FlakySurrogate:
+        calls = 0
+
+        def evaluate(self, design, corner, *, calibrate=True):
+            self.calls += 1
+            if self.calls == 2:
+                return Metrics.invalid("bad bias point")
+            return Metrics(peaking_db=10.0)
+
+    class FixedSpice:
+        def evaluate(self, design, corner):
+            return Metrics(peaking_db=8.0)
+
+        def close(self):
+            return None
+
+    hb = HybridBackend(ctx, spice_every=2, ema=0.5)
+    hb.surrogate = FlakySurrogate()
+    hb.spice = FixedSpice()
+    design = ctx.space.default()
+    for _ in range(3):
+        hb.evaluate(design, Corner())
+    # Valid #1, invalid #2, valid #3 -> one anchor after two valid evals.
+    assert hb.n_anchors == 1
+
+
+def test_hybrid_update_context_keeps_calibration_and_counts(ctx):
+    from dataclasses import replace
+
+    from nebula.metrics import Metrics
+    from nebula.sim.hybrid import HybridBackend
+
+    class FakeSurrogate:
+        def __init__(self):
+            self.ctx = None
+
+        def evaluate(self, design, corner, *, calibrate=True):
+            return Metrics(peaking_db=10.0)
+
+        def update_context(self, new_ctx):
+            self.ctx = new_ctx
+
+    class FakeSpice:
+        def __init__(self):
+            self.ctx = None
+
+        def evaluate(self, design, corner):
+            return Metrics(peaking_db=8.0)
+
+        def update_context(self, new_ctx):
+            self.ctx = new_ctx
+
+        def close(self):
+            return None
+
+    hb = HybridBackend(ctx, spice_every=2, ema=0.5)
+    hb.surrogate = FakeSurrogate()
+    hb.spice = FakeSpice()
+    design = ctx.space.default()
+    for _ in range(3):
+        hb.evaluate(design, Corner())
+    cal = hb.calibration
+    add_before = cal.add["peaking_db"]
+    anchors_before = hb.n_anchors
+    new_ctx = replace(ctx, operating=replace(ctx.operating, data_rate=8e9),
+                      _analyzer=None)
+    hb.update_context(new_ctx)
+    assert hb.ctx is new_ctx
+    assert hb.surrogate.ctx is new_ctx
+    assert hb.spice.ctx is new_ctx
+    assert hb.calibration is cal
+    assert cal.add["peaking_db"] == add_before
+    assert hb.n_anchors == anchors_before
+
+
+def test_cache_is_operating_point_aware(ctx):
+    from dataclasses import replace
+
+    cache = ResultCache()
+    be = CachedBackend(SurrogateBackend(ctx), cache)
+    design = analytic_design(pcie_gen2_ctle(), ctx)
+    corner = Corner(vdd=ctx.operating.vdd)
+    first = be.evaluate(design, corner)
+    new_ctx = replace(ctx, operating=replace(ctx.operating, data_rate=8e9),
+                      _analyzer=None)
+    be.update_context(new_ctx)
+    second = be.evaluate(design, corner)
+    assert second is not first
+    assert cache.misses == 2
+    assert cache.hits == 0
+
+
 # --------------------------------------------------------------------------- #
 # natural language
 # --------------------------------------------------------------------------- #

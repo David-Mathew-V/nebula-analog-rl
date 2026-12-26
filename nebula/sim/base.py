@@ -81,6 +81,18 @@ class SimBackend(ABC):
         """Default serial implementation; backends may parallelise."""
         return [self.evaluate(design, c) for c in corners]
 
+    def update_context(self, ctx: EvalContext) -> None:
+        """Point the backend at a new use case without discarding its state.
+
+        Backends that precompute operating-point-derived data (or own
+        long-lived calibration state) override this instead of being rebuilt.
+        """
+        self.ctx = ctx
+
+    def cache_tag(self) -> str:
+        """Extra state that must invalidate cached results when it changes."""
+        return ""
+
     def close(self) -> None:  # pragma: no cover - resource cleanup hook
         return None
 

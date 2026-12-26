@@ -113,8 +113,18 @@ class SurrogateBackend(SimBackend):
         super().__init__(ctx)
         # Residual corrections learned against SPICE; identity by default.
         self.calibration = calibration if calibration is not None else Calibration()
+        self._set_context(ctx)
+
+    def _set_context(self, ctx: EvalContext) -> None:
+        self.ctx = ctx
         lo, hi = ctx.operating.noise_f_lo, ctx.operating.noise_f_hi
         self._f_noise = np.logspace(math.log10(lo), math.log10(hi), _N_NOISE_PTS)
+
+    def update_context(self, ctx: EvalContext) -> None:
+        self._set_context(ctx)
+
+    def cache_tag(self) -> str:
+        return f"cal{self.calibration.n_updates}"
 
     # ------------------------------------------------------------------ #
     # Bias solve
@@ -295,7 +305,8 @@ class SurrogateBackend(SimBackend):
                              self.ctx.mirror_ratio, self.ctx.dfe_area)
 
     # ------------------------------------------------------------------ #
-    def evaluate(self, design: Design, corner: Corner) -> Metrics:
+    def evaluate(self, design: Design, corner: Corner, *,
+                 calibrate: bool = True) -> Metrics:
         t0 = time.perf_counter()
         ss = self.small_signal(design, corner)
         if not ss.valid:
@@ -342,7 +353,8 @@ class SurrogateBackend(SimBackend):
             corner=corner.key,
             n_sims=1,
         )
-        self.calibration.apply(m)
+        if calibrate:
+            self.calibration.apply(m)
 
         m.extra.update({
             "gm": ss.gm, "gm_id": ss.op1.gm_id, "ic": ss.op1.ic,

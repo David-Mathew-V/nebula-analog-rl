@@ -35,6 +35,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from .metrics import normalise_metric
+
 _EPS = 1e-12
 
 #: Metrics whose setpoint is tracked per run rather than only bounded.
@@ -310,15 +312,21 @@ class SpecSheet:
         return SpecSheet(new, self.operating, self.name)
 
     def sample_setpoints(self, rng, names: Iterable[str] = TRACKED_SPECS,
-                         tol: float = SETPOINT_TOL) -> SpecSheet:
+                         tol: float = SETPOINT_TOL,
+                         spread: float = 1.0) -> SpecSheet:
         """Draw new targets inside the range for the tracked specs.
 
         The draw is clamped to the interior so the whole ``±tol`` band fits
         inside ``[lo, hi]``; otherwise the tracking and range rules could
         contradict each other for targets sampled at an edge.
+
+        ``spread`` in ``[0, 1]`` narrows the draw around the centre of the
+        valid interior (geometric centre for positive log-scaled specs such as
+        ``fpeak``).  Training uses a small spread first and widens it to 1.0.
         """
         import math
 
+        spread = max(0.0, min(1.0, float(spread)))
         out: dict[str, float] = {}
         for name in names:
             try:
@@ -338,10 +346,12 @@ class SpecSheet:
             if hi_i <= lo_i:
                 lo_i = hi_i = 0.5 * (lo + hi)
             if name == "fpeak" and lo_i > 0:
-                out[name] = float(math.exp(rng.uniform(math.log(lo_i),
-                                                       math.log(hi_i))))
+                a, b = math.log(lo_i), math.log(hi_i)
+                mid, half = 0.5 * (a + b), 0.5 * (b - a) * spread
+                out[name] = float(math.exp(rng.uniform(mid - half, mid + half)))
             else:
-                out[name] = float(rng.uniform(lo_i, hi_i))
+                mid, half = 0.5 * (lo_i + hi_i), 0.5 * (hi_i - lo_i) * spread
+                out[name] = float(rng.uniform(mid - half, mid + half))
         return self.with_setpoints(out, rel_tol=tol)
 
     def setpoint_errors(self, metrics: Mapping[str, float]) -> dict[str, float]:
@@ -374,17 +384,44 @@ class SpecSheet:
         return "NOT MET"
 
     def goal_vector(self) -> list[float]:
-        """Log-compressed target values, used to goal-condition the policy.
+        """Normalised target values, used to goal-condition the policy.
 
-        The compression keeps 15 mW and 0.05 mm^2 on a comparable numeric
-        scale so the policy network sees a well-conditioned input.
+        Every target uses the same per-metric scale as the measurement
+        observation block, so the policy can compare "where it is" with
+        "where it is asked to be" directly and all eight goals are O(1).
+        """
+        return [normalise_metric(s.name, s.target) for s in self.specs]
+
+    def setpoint_observation(
+        self, metrics: Mapping[str, float] | None = None
+    ) -> list[float]:
+        """Fixed-width tracking block: ``(normalised_error, margin)`` per spec.
+
+        ``error`` is ``setpoint_error / tol`` (0 at the target, 1 at the
+        tolerance edge, clipped at 4); ``margin`` is the signed setpoint margin
+        (1 at target, 0 at the edge, negative outside, clipped to [-2, 2]).
+        The width depends only on :data:`TRACKED_SPECS` so the observation
+        layout is stable whether or not a sheet has setpoints.
         """
         import math
 
         out: list[float] = []
-        for s in self.specs:
-            t = s.target
-            out.append(math.copysign(math.log10(1.0 + abs(t)), t))
+        for name in TRACKED_SPECS:
+            try:
+                s = self[name]
+            except KeyError:
+                s = None
+            if s is None or s.setpoint is None:
+                out.extend((0.0, 0.0))
+                continue
+            value = float("nan") if metrics is None else metrics.get(
+                name, float("nan"))
+            if value is None or not math.isfinite(float(value)):
+                out.extend((4.0, -2.0))
+                continue
+            err = min(s.setpoint_error(value) / max(s.tol, _EPS), 4.0)
+            margin = max(-2.0, min(2.0, s.setpoint_margin(value)))
+            out.extend((float(err), float(margin)))
         return out
 
     def context_vector(self, channel=None) -> list[float]:

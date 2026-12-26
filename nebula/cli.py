@@ -331,10 +331,22 @@ def cmd_train(args) -> int:
     cfg = TrainConfig(
         algo=args.algo, total_timesteps=args.steps, n_envs=args.n_envs,
         seed=args.seed, backend=args.backend, pdk=args.pdk, outdir=args.out,
+        resume=args.resume, replay_buffer=args.replay_buffer,
+        load_replay_buffer=not args.no_replay_buffer,
+        save_replay_buffer=not args.no_save_replay_buffer,
+        stop_success_rate=args.stop_success_rate,
+        stop_window=args.stop_window,
+        stop_min_episodes=args.stop_min_episodes,
+        stop_min_steps=args.stop_min_steps,
+        stop_plateau_steps=args.stop_plateau_steps,
+        stop_plateau_min_delta=args.stop_plateau_min_delta,
+        curriculum_warmup_steps=args.curriculum_warmup_steps,
         env=EnvConfig(max_steps=args.max_steps, corner_stage=args.stage,
                       randomize_specs=args.randomize_specs,
                       sample_setpoints=not args.no_setpoints,
-                      setpoint_tol=args.setpoint_tol),
+                      setpoint_tol=args.setpoint_tol,
+                      curriculum=args.curriculum,
+                      curriculum_start_scale=args.curriculum_start_scale),
     )
     train(cfg, sheet, ctx)
     return 0
@@ -531,11 +543,49 @@ def build_parser() -> argparse.ArgumentParser:
     s = common(sub.add_parser("train", help="train the RL agent"),
                stage_default="nominal")
     s.add_argument("--algo", default="sac", choices=["sac", "ppo"])
-    s.add_argument("--steps", type=int, default=200_000)
+    s.add_argument("--steps", type=int, default=200_000,
+                   help="training steps; with --resume, additional steps")
     s.add_argument("--n-envs", type=int, default=4)
     s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--randomize-specs", action="store_true",
                    help="train a goal-conditioned policy over a family of sheets")
+    s.add_argument("--curriculum", action="store_true",
+                   help="start with narrow spec/operating jitter and setpoint "
+                        "spread, widening to full ranges over the warmup")
+    s.add_argument("--curriculum-warmup-steps", type=int, default=100_000,
+                   help="global steps over which the curriculum widens to "
+                        "full ranges (default 100000; 0 jumps to full)")
+    s.add_argument("--curriculum-start-scale", type=float, default=0.35,
+                   help="initial fraction of the jitter/setpoint spread "
+                        "(default 0.35; 1.0 is full)")
+    s.add_argument("--resume", default=None,
+                   help="model.zip or run directory to continue from")
+    s.add_argument("--replay-buffer", default=None,
+                   help="replay buffer .pkl to load (default: replay_buffer.pkl "
+                        "beside the resumed model)")
+    s.add_argument("--no-replay-buffer", action="store_true",
+                   help="do not load a saved replay buffer when resuming")
+    s.add_argument("--no-save-replay-buffer", action="store_true",
+                   help="do not save replay_buffer.pkl next to the model")
+    s.add_argument("--stop-success-rate", type=float, default=0.99,
+                   help="stop at this rolling success rate (fraction or "
+                        "percentage; default 0.99 = 99%%; 0 disables)")
+    s.add_argument("--stop-window", type=int, default=100,
+                   help="episodes in the rolling success-rate window "
+                        "(default 100)")
+    s.add_argument("--stop-min-episodes", type=int, default=None,
+                   help="minimum completed episodes before stopping "
+                        "(default: stop-window)")
+    s.add_argument("--stop-min-steps", type=int, default=0,
+                   help="minimum steps in this invocation before stopping")
+    s.add_argument("--stop-plateau-steps", "--stop-patience",
+                   dest="stop_plateau_steps", type=int, default=50_000,
+                   help="stop if rolling success fails to improve by at least "
+                        "--stop-plateau-min-delta for this many steps; "
+                        "0 disables (default 50000)")
+    s.add_argument("--stop-plateau-min-delta", type=float, default=0.01,
+                   help="improvement in rolling success rate that resets the "
+                        "plateau timer (default 0.01)")
     s.set_defaults(func=cmd_train, out="runs/sac")
 
     s = common(sub.add_parser("infer", help="run a trained policy"))

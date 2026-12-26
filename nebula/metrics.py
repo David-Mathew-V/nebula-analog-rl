@@ -38,6 +38,30 @@ _OBS_SCALE: dict[str, tuple[str, float]] = {
 }
 
 
+def normalise_metric(name: str, value: float | None) -> float:
+    """Map one raw metric (or a target value) to the observation scale.
+
+    Using the same map for measurements and goals keeps them directly
+    comparable inside the policy network, and keeps every input on a roughly
+    O(1) scale instead of letting raw SI values or ``log10(1 + target)``
+    dominate.
+    """
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return -2.0  # sentinel: unmeasurable
+    try:
+        mode, scale = _OBS_SCALE[name]
+    except KeyError:
+        # Custom specs outside the built-in metric set still need a bounded
+        # encoding; fall back to a signed log compression.
+        x = math.copysign(math.log10(1.0 + abs(float(value))), float(value))
+        return float(max(-4.0, min(4.0, x)))
+    if mode == "log":
+        x = math.log10(max(abs(float(value)), 1e-18) / scale)
+    else:
+        x = float(value) / scale
+    return float(max(-4.0, min(4.0, x)))
+
+
 @dataclass
 class Metrics:
     """Simulated performance of one design at one corner (or worst-case).
@@ -76,17 +100,7 @@ class Metrics:
 
     def obs_vector(self) -> list[float]:
         """Normalised metric block for the observation."""
-        out: list[float] = []
-        for k in METRIC_KEYS:
-            v = getattr(self, k)
-            mode, scale = _OBS_SCALE[k]
-            if v is None or (isinstance(v, float) and math.isnan(v)):
-                out.append(-2.0)  # sentinel: unmeasurable
-            elif mode == "log":
-                out.append(math.log10(max(abs(v), 1e-18) / scale))
-            else:
-                out.append(v / scale)
-        return [float(max(-4.0, min(4.0, x))) for x in out]
+        return [normalise_metric(k, getattr(self, k)) for k in METRIC_KEYS]
 
     @staticmethod
     def invalid(reason: str, corner: str = "tt") -> Metrics:

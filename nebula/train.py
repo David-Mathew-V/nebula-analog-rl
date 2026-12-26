@@ -31,7 +31,9 @@ seeding from a scripted expert inconsistent with the live policy.
 from __future__ import annotations
 
 import json
+import math
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,12 +67,206 @@ class TrainConfig:
     outdir: str = "runs/sac"
     save_every: int = 25_000
     log_every: int = 5_000
+    #: Continue from an existing model (.zip or a run directory).  With this
+    #: set, ``total_timesteps`` means *additional* steps, not total steps.
+    resume: str | None = None
+    #: Explicit replay buffer .pkl.  By default the buffer next to the resumed
+    #: model (``replay_buffer.pkl``) is loaded automatically.
+    replay_buffer: str | None = None
+    load_replay_buffer: bool = True
+    save_replay_buffer: bool = True
+    #: Early stopping.  ``stop_success_rate`` is a fraction in (0, 1]; values
+    #: in (1, 100] are accepted as percentages.  0 or None disables it.
+    stop_success_rate: float | None = 0.99
+    stop_window: int = 100
+    stop_min_episodes: int | None = None  #: None means ``stop_window``
+    stop_min_steps: int = 0
+    stop_plateau_steps: int = 50_000  #: 0 disables plateau stopping
+    stop_plateau_min_delta: float = 0.01
+    #: Steps over which the curriculum (when ``env.curriculum`` is on) widens
+    #: jitter and setpoint spread from ``env.curriculum_start_scale`` to 1.0.
+    curriculum_warmup_steps: int = 100_000
     env: EnvConfig = field(default_factory=EnvConfig)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["env"] = asdict(self.env)
         return d
+
+
+def curriculum_scale_at(start_scale: float, elapsed: int, warmup_steps: int) -> float:
+    """Linear curriculum scale: start_scale -> 1.0 over ``warmup_steps``."""
+    start = max(0.0, min(1.0, float(start_scale)))
+    warmup = max(0, int(warmup_steps))
+    if warmup <= 0:
+        return 1.0
+    frac = max(0.0, min(1.0, int(elapsed) / warmup))
+    return start + (1.0 - start) * frac
+
+
+@dataclass(frozen=True)
+class StopDecision:
+    reason: str
+    details: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"reason": self.reason, **self.details}
+
+
+class StopTracker:
+    """Rolling success-rate monitor behind target and plateau stopping.
+
+    Kept independent of Stable-Baselines3 so the stopping rules can be tested
+    directly.  Episodes are counted from this training invocation only (a
+    resumed stage starts with a fresh window).
+    """
+
+    def __init__(self, *, target_success_rate: float | None = 0.99,
+                 window: int = 100, min_episodes: int | None = None,
+                 min_steps: int = 0, plateau_steps: int = 50_000,
+                 plateau_min_delta: float = 0.01):
+        self.window = max(1, int(window))
+        self.min_episodes = (self.window if min_episodes is None
+                             else max(1, int(min_episodes)))
+        self.min_steps = max(0, int(min_steps))
+        self.plateau_steps = max(0, int(plateau_steps))
+        self.plateau_min_delta = max(0.0, float(plateau_min_delta))
+        if target_success_rate is None:
+            self.target_success_rate = None
+        else:
+            rate = float(target_success_rate)
+            if not math.isfinite(rate):
+                raise ValueError("stop_success_rate must be finite")
+            if rate > 1.0:
+                rate /= 100.0
+            if rate <= 0.0:
+                self.target_success_rate = None
+            elif rate > 1.0:
+                raise ValueError(
+                    "stop_success_rate must be a fraction in (0, 1] or a "
+                    f"percentage in (0, 100], got {target_success_rate!r}")
+            else:
+                self.target_success_rate = rate
+        self._window: deque[float] = deque(maxlen=self.window)
+        self._start_timestep: int | None = None
+        self.completed_episodes = 0
+        self.best_success_rate: float | None = None
+        self._last_improvement_step: int | None = None
+
+    def start(self, timestep: int) -> None:
+        self._start_timestep = int(timestep)
+        self._window.clear()
+        self.completed_episodes = 0
+        self.best_success_rate = None
+        self._last_improvement_step = None
+
+    @property
+    def rolling_success_rate(self) -> float | None:
+        if not self._window:
+            return None
+        return float(sum(self._window) / len(self._window))
+
+    def record_episode(self, success: bool, timestep: int) -> None:
+        self._window.append(1.0 if success else 0.0)
+        self.completed_episodes += 1
+        if self.completed_episodes < self.min_episodes:
+            return
+        rate = self.rolling_success_rate
+        assert rate is not None
+        if (self.best_success_rate is None
+                or rate >= self.best_success_rate + self.plateau_min_delta - 1e-12):
+            self.best_success_rate = rate
+            self._last_improvement_step = int(timestep)
+
+    def check(self, timestep: int) -> StopDecision | None:
+        if self._start_timestep is None:
+            self._start_timestep = 0
+        timestep = int(timestep)
+        stage_steps = timestep - self._start_timestep
+        rate = self.rolling_success_rate
+        if (rate is None
+                or self.completed_episodes < self.min_episodes
+                or stage_steps < self.min_steps):
+            return None
+        details: dict[str, Any] = {
+            "timestep": timestep,
+            "stage_timesteps": stage_steps,
+            "rolling_success_rate": rate,
+            "best_rolling_success_rate": self.best_success_rate,
+            "completed_episodes": self.completed_episodes,
+            "window": len(self._window),
+            "target_success_rate": self.target_success_rate,
+            "plateau_steps": self.plateau_steps,
+            "steps_since_improvement": (
+                None if self._last_improvement_step is None
+                else timestep - self._last_improvement_step),
+        }
+        if (self.target_success_rate is not None
+                and rate >= self.target_success_rate):
+            return StopDecision("target_success_rate", details)
+        if (self.plateau_steps > 0
+                and self._last_improvement_step is not None
+                and timestep - self._last_improvement_step >= self.plateau_steps):
+            return StopDecision("plateau", details)
+        return None
+
+
+def _resolve_resume_paths(resume: str | Path) -> tuple[Path, Path]:
+    p = Path(resume).expanduser()
+    if p.is_dir():
+        model_path = p / "model.zip"
+    elif p.suffix == ".zip":
+        model_path = p
+    elif (p.parent / f"{p.name}.zip").is_file():
+        model_path = p.parent / f"{p.name}.zip"
+    else:
+        model_path = p
+    if not model_path.is_file():
+        raise FileNotFoundError(f"resume model not found: {model_path}")
+    return model_path, model_path.parent / "replay_buffer.pkl"
+
+
+def _previous_best(model_path: Path) -> dict[str, Any] | None:
+    candidates = [model_path.parent / "best_design.json"]
+    if model_path.parent.name == "checkpoints":
+        candidates.append(model_path.parent.parent / "best_design.json")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and data.get("design"):
+            return data
+    return None
+
+
+def _load_replay_buffer(model, path: Path, cfg: TrainConfig) -> None:
+    model.load_replay_buffer(str(path))
+    rb = getattr(model, "replay_buffer", None)
+    if rb is None:
+        raise ValueError(f"replay buffer at {path} could not be loaded")
+    saved_envs = int(getattr(rb, "n_envs", 0))
+    if saved_envs != cfg.n_envs:
+        raise ValueError(
+            f"replay buffer at {path} was saved with n_envs={saved_envs}, "
+            f"but this run uses n_envs={cfg.n_envs}; replay buffers are "
+            "shaped by n_envs and must be resumed with the same value")
+    if tuple(rb.obs_shape) != tuple(model.observation_space.shape):
+        raise ValueError(
+            f"replay buffer observation shape {tuple(rb.obs_shape)} does not "
+            f"match the model's {tuple(model.observation_space.shape)}")
+    if int(rb.action_dim) != int(model.action_space.shape[0]):
+        raise ValueError(
+            f"replay buffer action dimension {rb.action_dim} does not match "
+            f"the model's {model.action_space.shape[0]}")
+    expected_capacity = max(cfg.buffer_size // cfg.n_envs, 1)
+    if int(rb.buffer_size) != expected_capacity:
+        raise ValueError(
+            f"replay buffer capacity {rb.buffer_size} does not match "
+            f"buffer_size={cfg.buffer_size} with n_envs={cfg.n_envs} "
+            f"(expected {expected_capacity}); resume with the same buffer size")
 
 
 # --------------------------------------------------------------------------- #
@@ -164,19 +360,42 @@ def seed_replay_buffer(model, sheet: SpecSheet, ctx: EvalContext,
 
 
 # --------------------------------------------------------------------------- #
-def _make_callbacks(cfg: TrainConfig, outdir: Path):
+def _make_callbacks(cfg: TrainConfig, outdir: Path,
+                    initial_best: dict[str, Any] | None = None):
     from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
 
     class DesignLogger(BaseCallback):
         """Streams environment-level statistics into the SB3 logger."""
 
-        def __init__(self, log_every: int):
+        def __init__(self, log_every: int, outdir: Path,
+                     initial_best: dict[str, Any] | None = None):
             super().__init__()
-            self.log_every = log_every
+            self.log_every = max(0, int(log_every))
+            self.outdir = outdir
             self.best_score = -np.inf
             self.best_design: dict | None = None
             self.best_metrics: dict | None = None
+            self.best_timestep = 0
+            if initial_best:
+                self.best_score = float(initial_best.get("score", -np.inf))
+                self.best_design = initial_best.get("design")
+                self.best_metrics = initial_best.get("metrics")
+                self.best_timestep = int(initial_best.get("timestep", 0))
+            self._next_log: int | None = None
             self.t0 = time.time()
+
+        def _write_best(self) -> None:
+            if not self.best_design:
+                return
+            (self.outdir / "best_design.json").write_text(
+                json.dumps({"design": self.best_design,
+                            "metrics": self.best_metrics,
+                            "score": self.best_score,
+                            "timestep": int(self.best_timestep)}, indent=2),
+                encoding="utf-8")
+
+        def flush(self) -> None:
+            self._write_best()
 
         def _on_step(self) -> bool:
             for info in self.locals.get("infos", []):
@@ -188,34 +407,129 @@ def _make_callbacks(cfg: TrainConfig, outdir: Path):
                     self.best_score = score
                     self.best_design = info.get("design")
                     self.best_metrics = info.get("metrics")
+                    self.best_timestep = int(self.num_timesteps)
 
-            if self.num_timesteps % self.log_every == 0:
-                envs = self.training_env
-                stats: dict[str, Any] = {}
-                try:
-                    stats = envs.env_method("stats")[0]
-                except Exception:
-                    pass
-                for k, v in stats.items():
-                    if isinstance(v, (int, float)):
-                        self.logger.record(f"design/{k}", v)
-                self.logger.record("design/best_score", self.best_score)
-                self.logger.record("design/wall_clock_s", time.time() - self.t0)
-                if self.best_design:
-                    (outdir / "best_design.json").write_text(
-                        json.dumps({"design": self.best_design,
-                                    "metrics": self.best_metrics,
-                                    "score": self.best_score,
-                                    "timestep": int(self.num_timesteps)}, indent=2),
-                        encoding="utf-8")
+            if self.log_every > 0:
+                if self._next_log is None:
+                    self._next_log = (
+                        (self.num_timesteps // self.log_every) + 1
+                    ) * self.log_every
+                if self.num_timesteps >= self._next_log:
+                    envs = self.training_env
+                    stats: dict[str, Any] = {}
+                    try:
+                        all_stats = envs.env_method("stats")
+                    except Exception:
+                        all_stats = []
+                    if all_stats:
+                        stats = dict(all_stats[0])
+                        # Each worker has its own hybrid calibration state: sum
+                        # anchor counts across workers and average calibration
+                        # metrics across workers.
+                        for k in list(stats):
+                            if k == "hybrid_anchors":
+                                stats[k] = sum(
+                                    float(s.get(k, 0.0)) for s in all_stats)
+                            elif k.startswith("calibration_"):
+                                vals = [float(s[k]) for s in all_stats
+                                        if isinstance(s.get(k), (int, float))
+                                        and math.isfinite(float(s[k]))]
+                                if vals:
+                                    stats[k] = sum(vals) / len(vals)
+                        failure_keys = {
+                            k for s in all_stats for k in s
+                            if k.startswith("episode_failure_")}
+                        for k in failure_keys:
+                            stats[k] = sum(
+                                float(s.get(k, 0.0)) for s in all_stats)
+                    for k, v in stats.items():
+                        if isinstance(v, (int, float)):
+                            self.logger.record(f"design/{k}", v)
+                    self.logger.record("design/best_score", self.best_score)
+                    self.logger.record("design/wall_clock_s",
+                                       time.time() - self.t0)
+                    self._write_best()
+                    while self._next_log <= self.num_timesteps:
+                        self._next_log += self.log_every
             return True
 
-    cbs = [DesignLogger(cfg.log_every)]
+    class CurriculumCallback(BaseCallback):
+        """Widen jitter/setpoint spread from the start scale to full."""
+
+        def __init__(self):
+            super().__init__()
+            self._start = 0
+            self._last_scale: float | None = None
+            self._start_scale = float(np.clip(
+                cfg.env.curriculum_start_scale, 0.0, 1.0))
+
+        def _apply(self, *, force: bool = False) -> None:
+            elapsed = max(0, int(self.num_timesteps) - self._start)
+            scale = curriculum_scale_at(
+                self._start_scale, elapsed, cfg.curriculum_warmup_steps)
+            if (force or self._last_scale is None
+                    or abs(scale - self._last_scale) >= 0.02
+                    or (scale >= 1.0 and self._last_scale < 1.0)):
+                self.training_env.env_method("set_curriculum_scale", scale)
+                self._last_scale = scale
+
+        def _on_training_start(self) -> None:
+            self._start = int(self.model.num_timesteps)
+            self._last_scale = None
+            self._apply(force=True)
+
+        def _on_step(self) -> bool:
+            self._apply()
+            return True
+
+    class StopOnCriteria(BaseCallback):
+        """Stop training on target success rate or a rolling-rate plateau."""
+
+        def __init__(self):
+            super().__init__()
+            self.tracker = StopTracker(
+                target_success_rate=cfg.stop_success_rate,
+                window=cfg.stop_window,
+                min_episodes=cfg.stop_min_episodes,
+                min_steps=cfg.stop_min_steps,
+                plateau_steps=cfg.stop_plateau_steps,
+                plateau_min_delta=cfg.stop_plateau_min_delta,
+            )
+            self.decision: StopDecision | None = None
+
+        def _on_training_start(self) -> None:
+            self.tracker.start(int(self.model.num_timesteps))
+
+        def _on_step(self) -> bool:
+            dones = self.locals.get("dones")
+            infos = self.locals.get("infos", [])
+            if dones is not None:
+                for done, info in zip(dones, infos, strict=False):
+                    if done:
+                        self.tracker.record_episode(
+                            bool(info.get("is_success", False)),
+                            int(self.num_timesteps))
+            decision = self.tracker.check(int(self.num_timesteps))
+            if decision is not None:
+                self.decision = decision
+                print(f"[nebula] early stop ({decision.reason}) at timestep "
+                      f"{decision.details['timestep']}: rolling success rate "
+                      f"{decision.details['rolling_success_rate']:.3f}")
+                return False
+            return True
+
+    design_logger = DesignLogger(cfg.log_every, outdir, initial_best)
+    stop_cb = StopOnCriteria()
+    cbs = []
+    if cfg.env.curriculum:
+        cbs.append(CurriculumCallback())
+    cbs.append(design_logger)
     if cfg.save_every > 0:
         cbs.append(CheckpointCallback(save_freq=max(cfg.save_every // cfg.n_envs, 1),
                                       save_path=str(outdir / "checkpoints"),
                                       name_prefix=cfg.algo))
-    return cbs
+    cbs.append(stop_cb)
+    return cbs, design_logger, stop_cb
 
 
 # --------------------------------------------------------------------------- #
@@ -239,6 +553,14 @@ def train(cfg: TrainConfig | None = None, sheet: SpecSheet | None = None,
             "    pip install stable-baselines3[extra] torch"
         ) from exc
 
+    algo = cfg.algo.lower()
+    if algo not in ("sac", "ppo"):
+        raise ValueError(f"unknown algo {cfg.algo!r}; use 'sac' or 'ppo'")
+    if cfg.replay_buffer and not cfg.resume:
+        raise ValueError("replay_buffer requires resume")
+    if algo != "sac" and cfg.replay_buffer:
+        raise ValueError("replay buffers are only supported for SAC")
+
     outdir = Path(cfg.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     (outdir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2),
@@ -248,44 +570,135 @@ def train(cfg: TrainConfig | None = None, sheet: SpecSheet | None = None,
 
     venv = make_vec_env(sheet, ctx, cfg)
     policy_kwargs = dict(net_arch=list(cfg.net_arch), activation_fn=nn.ReLU)
-
-    if cfg.algo.lower() == "sac":
-        model = SAC(
-            "MlpPolicy", venv, learning_rate=cfg.learning_rate,
-            buffer_size=cfg.buffer_size, batch_size=cfg.batch_size,
-            gamma=cfg.gamma, tau=cfg.tau, learning_starts=cfg.learning_starts,
-            train_freq=cfg.train_freq, gradient_steps=cfg.gradient_steps,
-            ent_coef="auto", policy_kwargs=policy_kwargs, seed=cfg.seed,
-            verbose=1, device="auto",
-        )
-        if cfg.seed_episodes > 0:
-            n = seed_replay_buffer(model, sheet, ctx, cfg, cfg.seed_episodes)
-            print(f"[nebula] seeded replay buffer with {n} expert transitions")
-    elif cfg.algo.lower() == "ppo":
-        model = PPO(
-            "MlpPolicy", venv, learning_rate=cfg.learning_rate,
-            gamma=cfg.gamma, n_steps=512, batch_size=cfg.batch_size,
-            n_epochs=10, gae_lambda=0.95, clip_range=0.2, ent_coef=0.002,
-            policy_kwargs=policy_kwargs, seed=cfg.seed, verbose=1, device="auto",
-        )
-    else:
-        raise ValueError(f"unknown algo {cfg.algo!r}; use 'sac' or 'ppo'")
-
-    # tensorboard is an optional dependency; asking the logger for a format it
-    # cannot build aborts the run before a single step.
-    formats = ["stdout", "csv"]
+    resume_model_path: Path | None = None
+    loaded_buffer_path: Path | None = None
+    previous_best: dict[str, Any] | None = None
+    model = None
     try:
-        import tensorboard  # noqa: F401
+        if cfg.resume:
+            resume_model_path, auto_buffer = _resolve_resume_paths(cfg.resume)
+            previous_best = _previous_best(resume_model_path)
+            Algo = SAC if algo == "sac" else PPO
+            model = Algo.load(str(resume_model_path), env=venv, device="auto")
+            print(f"[nebula] resumed from {resume_model_path} at "
+                  f"{int(model.num_timesteps)} timesteps")
+            if algo == "sac":
+                if cfg.load_replay_buffer:
+                    if cfg.replay_buffer:
+                        buffer_path = Path(cfg.replay_buffer).expanduser()
+                        if not buffer_path.is_file():
+                            raise FileNotFoundError(
+                                f"replay buffer not found: {buffer_path}")
+                    elif auto_buffer.is_file():
+                        buffer_path = auto_buffer
+                    else:
+                        buffer_path = None
+                    if buffer_path is None:
+                        print(f"[nebula] warning: no replay buffer found for "
+                              f"{resume_model_path} -- resuming with an empty one")
+                    else:
+                        _load_replay_buffer(model, buffer_path, cfg)
+                        loaded_buffer_path = buffer_path
+                        n_transitions = (model.replay_buffer.size()
+                                         * cfg.n_envs)
+                        print(f"[nebula] loaded replay buffer from {buffer_path} "
+                              f"({n_transitions} transitions)")
+                else:
+                    print("[nebula] replay buffer loading disabled")
+        elif algo == "sac":
+            model = SAC(
+                "MlpPolicy", venv, learning_rate=cfg.learning_rate,
+                buffer_size=cfg.buffer_size, batch_size=cfg.batch_size,
+                gamma=cfg.gamma, tau=cfg.tau, learning_starts=cfg.learning_starts,
+                train_freq=cfg.train_freq, gradient_steps=cfg.gradient_steps,
+                ent_coef="auto", policy_kwargs=policy_kwargs, seed=cfg.seed,
+                verbose=1, device="auto",
+            )
+            if cfg.seed_episodes > 0:
+                n = seed_replay_buffer(model, sheet, ctx, cfg, cfg.seed_episodes)
+                print(f"[nebula] seeded replay buffer with {n} expert transitions")
+        else:
+            model = PPO(
+                "MlpPolicy", venv, learning_rate=cfg.learning_rate,
+                gamma=cfg.gamma, n_steps=512, batch_size=cfg.batch_size,
+                n_epochs=10, gae_lambda=0.95, clip_range=0.2, ent_coef=0.002,
+                policy_kwargs=policy_kwargs, seed=cfg.seed, verbose=1,
+                device="auto",
+            )
 
-        formats.append("tensorboard")
-    except ImportError:
-        print("[nebula] tensorboard not installed -- logging to stdout and CSV only")
-    model.set_logger(configure(str(outdir / "logs"), formats))
-    model.learn(total_timesteps=cfg.total_timesteps,
-                callback=_make_callbacks(cfg, outdir), progress_bar=False)
-    model.save(str(outdir / "model"))
-    venv.close()
-    print(f"[nebula] training complete -> {outdir}")
+        # tensorboard is an optional dependency; asking the logger for a format it
+        # cannot build aborts the run before a single step.
+        formats = ["stdout", "csv"]
+        try:
+            import tensorboard  # noqa: F401
+
+            formats.append("tensorboard")
+        except ImportError:
+            print("[nebula] tensorboard not installed -- logging to stdout and CSV only")
+        model.set_logger(configure(str(outdir / "logs"), formats))
+        callbacks, design_logger, stop_cb = _make_callbacks(
+            cfg, outdir, previous_best)
+        start_timesteps = int(model.num_timesteps)
+        model.learn(total_timesteps=cfg.total_timesteps,
+                    callback=callbacks, progress_bar=False,
+                    reset_num_timesteps=cfg.resume is None)
+        end_timesteps = int(model.num_timesteps)
+        design_logger.flush()
+
+        stop_info = (stop_cb.decision.to_dict() if stop_cb.decision is not None
+                     else {"reason": "max_timesteps",
+                           "timestep": end_timesteps,
+                           "stage_timesteps": end_timesteps - start_timesteps,
+                           "rolling_success_rate":
+                               stop_cb.tracker.rolling_success_rate,
+                           "best_rolling_success_rate":
+                               stop_cb.tracker.best_success_rate,
+                           "completed_episodes":
+                               stop_cb.tracker.completed_episodes})
+        model.save(str(outdir / "model"))
+        replay_saved: Path | None = None
+        if (cfg.save_replay_buffer and algo == "sac"
+                and getattr(model, "replay_buffer", None) is not None):
+            replay_saved = outdir / "replay_buffer.pkl"
+            model.save_replay_buffer(str(replay_saved))
+            n_transitions = model.replay_buffer.size() * cfg.n_envs
+            print(f"[nebula] saved replay buffer to {replay_saved} "
+                  f"({n_transitions} transitions)")
+        failure_totals: dict[str, int] = {}
+        try:
+            all_stats = venv.env_method("stats")
+        except Exception:
+            all_stats = []
+        for env_stats in all_stats:
+            for k, v in env_stats.items():
+                if (k.startswith("episode_failure_")
+                        and isinstance(v, (int, float))):
+                    key = k.removeprefix("episode_failure_")
+                    failure_totals[key] = (
+                        failure_totals.get(key, 0) + int(v))
+        summary = {
+            "resumed_from": (str(resume_model_path) if resume_model_path
+                             else None),
+            "replay_buffer_loaded": (str(loaded_buffer_path)
+                                     if loaded_buffer_path else None),
+            "replay_buffer_saved": str(replay_saved) if replay_saved else None,
+            "start_timesteps": start_timesteps,
+            "end_timesteps": end_timesteps,
+            "requested_stage_steps": cfg.total_timesteps,
+            "executed_stage_steps": end_timesteps - start_timesteps,
+            "stop_reason": stop_info.get("reason"),
+            "stop": stop_info,
+            "rolling_success_rate": stop_cb.tracker.rolling_success_rate,
+            "best_rolling_success_rate": stop_cb.tracker.best_success_rate,
+            "completed_episodes": stop_cb.tracker.completed_episodes,
+            "episode_failures": failure_totals,
+        }
+        (outdir / "training_summary.json").write_text(
+            json.dumps(summary, indent=2), encoding="utf-8")
+        print(f"[nebula] training complete -> {outdir} "
+              f"(stop reason: {stop_info.get('reason')})")
+    finally:
+        venv.close()
     return model, outdir
 
 

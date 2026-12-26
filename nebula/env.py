@@ -8,9 +8,19 @@ block                      size   contents
 sizing                     10     current design in unit space, ``[-1, 1]``
 measurements               10     normalised metrics from the last evaluation
 spec margins               8      normalised, signed, clipped to ``[-2, 2]``
-spec targets (goal)        8      log-compressed target vector
+setpoint tracking          4      (error, margin) for ``peaking_db`` / ``fpeak``
+spec targets (goal)        8      normalised per-spec targets
+operating context          3      Nyquist, channel loss, channel length
 progress                   3      best margin so far, step fraction, valid flag
 =========================  =====  =============================================
+
+The 8-spec target block is separate from the range margins because only
+``peaking_db`` and ``fpeak`` carry setpoints.  The tracking block exposes
+their nominal-corner relative error and signed margin directly, so the policy
+does not have to infer a 1-5% target from the much wider range margins.  The
+goal block uses the same per-metric normalisation as the measurement block:
+the policy can compare its current metrics against the requested targets
+directly, and every input is O(1).
 
 The spec-target block is what makes the policy *goal conditioned*: it can be
 trained on randomised spec sheets and then asked for a design against a sheet
@@ -33,6 +43,7 @@ the per-step penalty in the reward this is what pushes the agent toward the
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,7 +58,10 @@ from .reward import RewardConfig, RewardFunction
 from .sim.base import EvalContext, make_backend
 from .sim.cache import ResultCache
 from .sim.evaluator import DesignEvaluator, EvalResult
-from .specs import SpecSheet, pcie_gen2_ctle
+from .specs import TRACKED_SPECS, SpecSheet, pcie_gen2_ctle
+
+#: Fixed observation block widths.
+SETPOINT_OBS_DIM = 2 * len(TRACKED_SPECS)
 
 
 @dataclass
@@ -66,6 +80,11 @@ class EnvConfig:
     corner_stage: str = "nominal"
     escalate: bool = True
     successes_to_escalate: int = 8
+    #: When on, jitter and setpoint spread start at ``curriculum_start_scale``
+    #: and are widened toward their configured ranges by the training loop.
+    #: Kept off by default so direct EnvConfig users see the full ranges.
+    curriculum: bool = False
+    curriculum_start_scale: float = 0.35
     reward: RewardConfig = field(default_factory=RewardConfig)
     #: Ranges used when ``randomize_specs`` is on, as multipliers of the sheet.
     spec_jitter: dict[str, tuple[float, float]] = field(default_factory=lambda: {
@@ -115,7 +134,7 @@ class EqualizerDesignEnv(Env):
 
         n_p = len(self.space)
         n_s = len(self.sheet)
-        self.obs_dim = n_p + 10 + n_s + n_s + 3 + 3  # ...+ operating context
+        self.obs_dim = (n_p + 10 + n_s + SETPOINT_OBS_DIM + n_s + 3 + 3)
         self.action_space = Box(-1.0, 1.0, (n_p,), dtype=np.float32)
         self.observation_space = Box(-np.inf, np.inf, (self.obs_dim,), dtype=np.float32)
 
@@ -137,14 +156,29 @@ class EqualizerDesignEnv(Env):
         self.episode_count = 0
         self.total_steps = 0
         self.success_count = 0
+        self.episode_failures: Counter[str] = Counter()
+        self.curriculum_scale = (
+            float(np.clip(self.cfg.curriculum_start_scale, 0.0, 1.0))
+            if self.cfg.curriculum else 1.0)
         self._warm_cache: Design | None = None
         self._warm_cache_key: tuple | None = None
+
+    # ------------------------------------------------------------------ #
+    # curriculum
+    # ------------------------------------------------------------------ #
+    def _difficulty_scale(self) -> float:
+        return float(self.curriculum_scale) if self.cfg.curriculum else 1.0
+
+    def set_curriculum_scale(self, scale: float) -> None:
+        """Set jitter/setpoint spread in [0, 1]; called by the trainer."""
+        self.curriculum_scale = float(np.clip(scale, 0.0, 1.0))
 
     # ------------------------------------------------------------------ #
     # spec randomisation
     # ------------------------------------------------------------------ #
     def _sample_sheet(self) -> SpecSheet:
         sheet = self.base_sheet
+        scale = self._difficulty_scale()
         if self.cfg.randomize_specs:
             overrides: dict[str, float] = {}
             for name, (lo, hi) in self.cfg.spec_jitter.items():
@@ -153,13 +187,18 @@ class EqualizerDesignEnv(Env):
                 except KeyError:
                     continue
                 base = s.hi if s.hi != float("inf") else s.lo
-                overrides[name] = float(base * self.rng.uniform(lo, hi))
+                jlo = 1.0 + scale * (lo - 1.0)
+                jhi = 1.0 + scale * (hi - 1.0)
+                overrides[name] = float(base * self.rng.uniform(jlo, jhi))
             sheet = self.base_sheet.rescaled(**overrides)
             if self.cfg.operating_jitter:
                 from dataclasses import replace as _replace
-                op_kw = {k: getattr(self.base_sheet.operating, k)
-                         * self.rng.uniform(lo, hi)
-                         for k, (lo, hi) in self.cfg.operating_jitter.items()}
+                op_kw = {}
+                for k, (lo, hi) in self.cfg.operating_jitter.items():
+                    jlo = 1.0 + scale * (lo - 1.0)
+                    jhi = 1.0 + scale * (hi - 1.0)
+                    op_kw[k] = (getattr(self.base_sheet.operating, k)
+                                * self.rng.uniform(jlo, jhi))
                 sheet = SpecSheet(list(sheet),
                                   _replace(self.base_sheet.operating, **op_kw),
                                   sheet.name)
@@ -169,7 +208,8 @@ class EqualizerDesignEnv(Env):
         # the default sheet has no setpoints and gets a new draw per episode.
         pinned = any(s.setpoint is not None for s in sheet)
         if self.cfg.sample_setpoints and not pinned:
-            sheet = sheet.sample_setpoints(self.rng, tol=self.cfg.setpoint_tol)
+            sheet = sheet.sample_setpoints(self.rng, tol=self.cfg.setpoint_tol,
+                                           spread=scale)
         return sheet
 
     # ------------------------------------------------------------------ #
@@ -178,11 +218,14 @@ class EqualizerDesignEnv(Env):
     def _obs(self) -> np.ndarray:
         m: Metrics = self.result.worst if self.result else Metrics.invalid("unevaluated")
         margins = self.result.margins if self.result else {}
+        nominal = (self.result.nominal_metrics.as_dict()
+                   if self.result else None)
         parts: list[float] = []
         parts.extend(self.space.to_unit(self.design))
         parts.extend(m.obs_vector())
         parts.extend(float(np.clip(margins.get(s.name, -1.0), -2.0, 2.0))
                      for s in self.sheet)
+        parts.extend(self.sheet.setpoint_observation(nominal))
         parts.extend(self.sheet.goal_vector())
         parts.extend(self.sheet.context_vector(self.ctx.channel))
         parts.append(float(np.clip(self._best_margin, -2.0, 2.0)))
@@ -203,8 +246,14 @@ class EqualizerDesignEnv(Env):
             # The analytic first cut depends on the episode setpoint, so the
             # cache is keyed on it; reusing one mid-point design across
             # episodes would seed every episode at the wrong target.
-            key = tuple(sorted((s.name, s.setpoint) for s in self.sheet
-                               if s.setpoint is not None))
+            key = (
+                tuple(sorted((s.name, s.setpoint) for s in self.sheet
+                             if s.setpoint is not None)),
+                tuple((s.name, s.lo, s.hi) for s in self.sheet),
+                tuple(sorted(
+                    (k, float(v))
+                    for k, v in self.sheet.operating.to_dict().items())),
+            )
             if self._warm_cache is None or self._warm_cache_key != key:
                 self._warm_cache = analytic_design(self.sheet, self.ctx)
                 self._warm_cache_key = key
@@ -212,15 +261,16 @@ class EqualizerDesignEnv(Env):
         return self.space.sample(self.rng)
 
     def _retarget(self, sheet: SpecSheet) -> None:
-        """Point the evaluator at a new sheet, rebuilding the context if the
-        *operating point* moved.
+        """Point the evaluator at a new sheet, updating the context in place
+        if the *operating point* moved.
 
         ``EvalContext`` derives the channel response, FFT grids and pulse
         spectrum from the operating point once, in ``__post_init__``.  Jitter
-        the data rate without rebuilding it and the agent is told the rate
+        the data rate without updating it and the agent is told the rate
         changed while every design is still scored against the old channel --
-        training on a contradiction.  Rebuilding costs 1.6 ms against a ~240 ms
-        episode, so it is simply done.
+        training on a contradiction.  The backend itself is kept alive so
+        hybrid calibration, anchor counters and the cache survive across
+        episodes.
         """
         self.evaluator.sheet = sheet
         op = sheet.operating
@@ -230,10 +280,7 @@ class EqualizerDesignEnv(Env):
         self.ctx = _replace(self.ctx, operating=op, _analyzer=None, space=self.space,
                             channel=type(self.ctx.channel)(
                                 length_in=op.channel_length_in))
-        self.evaluator.backend = make_backend(self._backend_name, self.ctx,
-                                              **self._backend_kwargs)
-        self.evaluator.raw_backend = self.evaluator.backend
-        self.evaluator.ctx = self.ctx
+        self.evaluator.update_context(self.ctx)
 
     # ------------------------------------------------------------------ #
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -277,10 +324,59 @@ class EqualizerDesignEnv(Env):
         if terminated:
             self.success_count += 1
 
+        escalated_to: str | None = None
+        failure_reasons: list[str] = []
+        if terminated or truncated:
+            if self.cfg.escalate and self.evaluator.record_episode(terminated):
+                escalated_to = self.evaluator.stage
+            if not terminated:
+                failure_reasons = self._record_episode_failure()
+
         info = self._info()
         info.update(rinfo)
         info["is_success"] = terminated
+        info["episode_failure_reasons"] = failure_reasons
+        info["escalated_to"] = escalated_to
         return self._obs(), float(reward), terminated, truncated, info
+
+    # ------------------------------------------------------------------ #
+    def _record_episode_failure(self) -> list[str]:
+        """Classify a failed episode's final evaluation for logging.
+
+        Counts invalid designs separately; otherwise each failing range spec
+        and each missed setpoint is counted independently (an episode can
+        fail both).  ``setpoint_only`` records the cases where the range was
+        met but the tracking requirement was not.
+        """
+        self.episode_failures["total"] += 1
+        res = self.result
+        if res is None:
+            self.episode_failures["other"] += 1
+            return ["other"]
+        if not res.valid:
+            self.episode_failures["invalid"] += 1
+            return ["invalid"]
+        reasons: list[str] = []
+        range_failed = [s.name for s in self.sheet
+                        if res.margins.get(s.name, -1.0) < 0.0]
+        nominal = res.nominal_metrics.as_dict()
+        setpoint_failed = [s.name for s in self.sheet
+                           if s.setpoint is not None
+                           and not s.setpoint_met(nominal.get(s.name, float("nan")))]
+        for name in range_failed:
+            key = f"range_{name}"
+            self.episode_failures[key] += 1
+            reasons.append(key)
+        for name in setpoint_failed:
+            key = f"setpoint_{name}"
+            self.episode_failures[key] += 1
+            reasons.append(key)
+        if setpoint_failed and not range_failed:
+            self.episode_failures["setpoint_only"] += 1
+        if not reasons:
+            self.episode_failures["other"] += 1
+            reasons.append("other")
+        return reasons
 
     # ------------------------------------------------------------------ #
     def _track_best(self) -> None:
@@ -346,7 +442,14 @@ class EqualizerDesignEnv(Env):
         s = self.evaluator.stats()
         s.update({"episodes": self.episode_count, "steps": self.total_steps,
                   "successes": self.success_count,
-                  "success_rate": self.success_count / max(self.episode_count, 1)})
+                  "success_rate": self.success_count / max(self.episode_count, 1),
+                  "curriculum_scale": self._difficulty_scale()})
+        s.update({f"episode_failure_{k}": float(v)
+                  for k, v in self.episode_failures.items()})
+        backend = getattr(self.evaluator, "raw_backend", self.evaluator.backend)
+        backend_stats = getattr(backend, "stats", None)
+        if callable(backend_stats):
+            s.update(backend_stats())
         return s
 
 

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from nebula.env import EnvConfig, EqualizerDesignEnv
+from nebula.env import SETPOINT_OBS_DIM, EnvConfig, EqualizerDesignEnv
 from nebula.metrics import Metrics
 from nebula.pdk import get_pdk
 from nebula.reward import RewardConfig, RewardFunction
@@ -22,6 +22,9 @@ def env():
 
 
 def test_spaces(env):
+    assert env.obs_dim == (len(env.space) + 10 + len(env.sheet)
+                           + SETPOINT_OBS_DIM + len(env.sheet) + 3 + 3)
+    assert env.obs_dim == 46
     assert env.action_space.shape == (len(env.space),)
     assert env.observation_space.shape == (env.obs_dim,)
     obs, info = env.reset(seed=1)
@@ -190,3 +193,156 @@ def test_observation_carries_the_operating_point():
     assert len(obs) > 1
     vals = list(obs.values())
     assert any(not np.allclose(vals[0], v) for v in vals[1:])
+
+
+def test_observation_exposes_setpoint_error_and_margin():
+    from nebula.env import EnvConfig, EqualizerDesignEnv
+
+    sheet = pcie_gen2_ctle()
+    env = EqualizerDesignEnv(
+        sheet=sheet, backend="surrogate",
+        config=EnvConfig(max_steps=2, sample_setpoints=True,
+                         setpoint_tol=0.05),
+        seed=0)
+    try:
+        obs, _ = env.reset(seed=17)
+        nominal = env.result.nominal_metrics.as_dict()
+        start = (env.obs_dim - 3 - 3 - len(env.sheet) - SETPOINT_OBS_DIM)
+        block = obs[start:start + SETPOINT_OBS_DIM]
+        expected = env.sheet.setpoint_observation(nominal)
+        assert block == pytest.approx(expected, abs=1e-6)
+        for i, name in enumerate(("peaking_db", "fpeak")):
+            s = env.sheet[name]
+            assert block[2 * i] == pytest.approx(
+                min(s.setpoint_error(nominal[name]) / s.tol, 4.0), abs=1e-6)
+            assert block[2 * i + 1] == pytest.approx(
+                max(-2.0, min(2.0, s.setpoint_margin(nominal[name]))), abs=1e-6)
+    finally:
+        env.close()
+
+
+def test_curriculum_narrows_jitter_and_setpoints_then_widens():
+    from nebula.env import EnvConfig, EqualizerDesignEnv
+
+    base = pcie_gen2_ctle()
+    ctx = EvalContext(pdk=get_pdk("generic130"), operating=base.operating)
+    env = EqualizerDesignEnv(
+        sheet=base, ctx=ctx, backend="surrogate",
+        config=EnvConfig(randomize_specs=True, curriculum=True,
+                         curriculum_start_scale=0.25, max_steps=2),
+        seed=0)
+    try:
+        assert env.stats()["curriculum_scale"] == pytest.approx(0.25)
+        env.set_curriculum_scale(0.0)
+        env.reset(seed=3)
+        assert env.sheet.operating.data_rate == pytest.approx(
+            base.operating.data_rate)
+        assert env.sheet.operating.channel_length_in == pytest.approx(
+            base.operating.channel_length_in)
+        assert env.sheet["power"].hi == pytest.approx(base["power"].hi)
+        centre = base.sample_setpoints(np.random.default_rng(0),
+                                       tol=env.cfg.setpoint_tol, spread=0.0)
+        assert env.sheet["peaking_db"].setpoint == pytest.approx(
+            centre["peaking_db"].setpoint)
+        assert env.sheet["fpeak"].setpoint == pytest.approx(
+            centre["fpeak"].setpoint)
+
+        env.set_curriculum_scale(1.0)
+        rates = set()
+        for seed in range(8):
+            env.reset(seed=seed)
+            rates.add(round(env.sheet.operating.data_rate, 6))
+        assert len(rates) > 1
+        assert env.stats()["curriculum_scale"] == pytest.approx(1.0)
+    finally:
+        env.close()
+
+
+def test_episode_failure_logging_classifies_range_and_setpoint():
+    from nebula.env import EnvConfig, EqualizerDesignEnv
+    from nebula.sim.evaluator import EvalResult
+
+    sheet = pcie_gen2_ctle().with_setpoints(
+        {"peaking_db": 7.5, "fpeak": 1.875e9}, rel_tol=0.05)
+    ctx = EvalContext(pdk=get_pdk("generic130"), operating=sheet.operating)
+    env = EqualizerDesignEnv(
+        sheet=sheet, ctx=ctx, backend="surrogate",
+        config=EnvConfig(max_steps=1, randomize_specs=False,
+                         sample_setpoints=False, escalate=False),
+        seed=0)
+    try:
+        good = {"peaking_db": 7.5, "fpeak": 1.875e9, "hd3_db": -40.0,
+                "noise_rms": 0.8e-3, "power": 9e-3, "area": 1e-8,
+                "eye_h": 0.55, "eye_v": 0.15}
+        off_target = dict(good, peaking_db=9.0)
+        env.result = EvalResult(
+            worst=Metrics(**off_target), nominal=Metrics(**off_target),
+            margins=sheet.margins(off_target),
+            tracking=sheet.setpoint_errors(off_target),
+            setpoints_ok=False, all_met=False)
+        reasons = env._record_episode_failure()
+        assert "setpoint_peaking_db" in reasons
+        assert "range_peaking_db" not in reasons
+        assert env.stats()["episode_failure_setpoint_only"] == 1.0
+
+        bad_power = dict(good, power=30e-3)
+        env.result = EvalResult(
+            worst=Metrics(**bad_power), nominal=Metrics(**bad_power),
+            margins=sheet.margins(bad_power),
+            tracking=sheet.setpoint_errors(bad_power),
+            setpoints_ok=True, all_met=False)
+        reasons = env._record_episode_failure()
+        assert "range_power" in reasons
+        assert env.stats()["episode_failure_range_power"] == 1.0
+        assert env.stats()["episode_failure_total"] == 2.0
+    finally:
+        env.close()
+
+
+def test_escalation_follows_successful_episodes(monkeypatch):
+    from nebula.env import EnvConfig, EqualizerDesignEnv
+    from nebula.sim.evaluator import EvalResult
+
+    sheet = pcie_gen2_ctle()
+    ctx = EvalContext(pdk=get_pdk("generic130"), operating=sheet.operating)
+    env = EqualizerDesignEnv(
+        sheet=sheet, ctx=ctx, backend="surrogate",
+        config=EnvConfig(max_steps=1, randomize_specs=False,
+                         sample_setpoints=False, successes_to_escalate=1),
+        seed=0)
+    try:
+        m = Metrics(peaking_db=7.5, fpeak=1.875e9, hd3_db=-40.0,
+                    noise_rms=0.8e-3, power=9e-3, area=1e-8,
+                    eye_h=0.55, eye_v=0.15, valid=True)
+        def perfect(design, *args, **kwargs):
+            return EvalResult(worst=m, nominal=m,
+                              margins={n: 0.5 for n in sheet.names},
+                              all_met=True, setpoints_ok=True)
+        monkeypatch.setattr(env.evaluator, "evaluate", perfect)
+        env.reset(seed=0)
+        assert env.evaluator.stage == "nominal"
+        _, _, terminated, _, info = env.step(env.action_space.sample() * 0)
+        assert terminated
+        assert info["escalated_to"] == "fast"
+        assert env.evaluator.stage == "fast"
+    finally:
+        env.close()
+
+
+def test_randomised_operating_points_keep_the_hybrid_backend():
+    from nebula.env import EnvConfig, EqualizerDesignEnv
+
+    env = EqualizerDesignEnv(
+        config=EnvConfig(randomize_specs=True, max_steps=2),
+        backend="hybrid", seed=0, backend_kwargs={"spice_every": 100})
+    env.reset(seed=0)
+    be = env.evaluator.raw_backend
+    be.calibration.add["peaking_db"] = -1.25
+    rate0 = env.sheet.operating.data_rate
+    env.reset(seed=1)
+    assert env.sheet.operating.data_rate != rate0
+    assert env.evaluator.raw_backend is be
+    assert be.ctx is env.ctx
+    assert be.surrogate.ctx is env.ctx
+    assert be.calibration.add["peaking_db"] == -1.25
+    env.close()

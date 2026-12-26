@@ -187,18 +187,24 @@ learning algorithm.
    channel length, the two things that actually move the problem.
 3. **The evaluation context has to move with the sheet.** `EvalContext` derives
    the channel response, FFT grids and pulse spectrum from the operating point
-   once, in `__post_init__`. Jittering the data rate without rebuilding it would
+   once, in `__post_init__`. Jittering the data rate without updating it would
    have told the agent the rate changed while still scoring every design against
-   the old channel — training on a contradiction. `_retarget` rebuilds it;
-   measured at 1.6 ms against a ~240 ms episode, so there was no reason not to.
+   the old channel — training on a contradiction. `_retarget` now updates the
+   context and backend in place, and the result cache keys include the operating
+   point so results from one use case are never reused for another. Keeping the
+   backend alive also preserves hybrid calibration and anchor counters across
+   operating-point changes.
 
 Retrained on that curriculum: **99% episode success at 4.03 steps**, against the
 previous 66% on a materially easier one. Both regressions are pinned by
 `test_operating_jitter_moves_the_evaluation_context_too` and
 `test_observation_carries_the_operating_point`.
 
-The observation grew from 39 numbers to 42, so **policies trained before this
-change no longer load** — `runs/sac_200k` is superseded by `runs/sac_wide`.
+The observation grew from 39 numbers to 42 at that point, so policies trained
+before this change no longer load — `runs/sac_200k` is superseded by
+`runs/sac_wide`. The later setpoint-tracking block (below) grew it again to 46;
+models and replay buffers from the 42-number layout cannot be resumed with the
+new observation.
 
 ### The surrogate ladder, and why it is still here
 
@@ -660,9 +666,11 @@ Log scaling is the single most important modelling choice here. On a linear
 axis, 90% of the policy's output range lands in the top decade and it cannot
 make proportional moves in the bottom one.
 
-**State** — 42 numbers: sizing in unit space (10), normalised measurements
-(10), signed spec margins (8), **target spec vector** (8), operating context
-(3: Nyquist, channel loss, channel length) and progress (3).
+**State** — 46 numbers: sizing in unit space (10), normalised measurements
+(10), signed range margins (8), **setpoint tracking** (4: relative error and
+signed margin for `peaking_db` / `fpeak` at the nominal corner), **target spec
+vector** (8, normalised with the same per-metric scale as the measurements),
+operating context (3: Nyquist, channel loss, channel length) and progress (3).
 
 The target block makes the policy *goal conditioned*. Train with
 `--randomize-specs` and one policy designs against sheets it has never seen —
@@ -671,7 +679,25 @@ it the policy memorises a single operating point. When setpoint sampling is on,
 the tracked specs carry the **episode's** setpoint in that block, so the policy
 sees which point in the range it is being asked to hit, not just the range.
 A target pinned by `--target-*` (or a spec file) stays fixed across resets, so
-inference optimises the same point it is signed off against.
+inference optimises the same point it is signed off against. The separate
+tracking block exposes the normalized setpoint error (0 at target, 1 at the
+5% tolerance edge) and margin directly, so the policy does not have to infer
+tight tracking from the much wider range margins.
+
+Training can optionally use a difficulty curriculum (`--curriculum`, with
+`--curriculum-start-scale 0.35` and `--curriculum-warmup-steps 100000`): spec
+bounds, operating jitter and setpoint spread start narrow and widen linearly
+to their full configured ranges over the warmup. `design/curriculum_scale` is
+logged in `progress.csv`. Every episode also updates cumulative
+`design/episode_failure_*` counters (invalid, failed range spec, missed
+setpoint, and `setpoint_only`) and the totals are written to
+`training_summary.json` under `episode_failures`.
+
+Corner escalation is episode-level: each ended episode records success/failure,
+and `--randomize-specs` training advances `nominal → fast → mc → full` after
+consecutive successful episodes (8 by default) instead of trying to count
+successes per evaluation. Success terminates an episode immediately, which is
+why the earlier per-evaluation counter could effectively never fire.
 
 **Reward** — four properties, each load-bearing:
 
@@ -845,11 +871,68 @@ python -m nebula calibrate -n 30        # measure surrogate residuals first
 ```
 
 `hybrid` runs the surrogate in the inner loop and re-anchors against SPICE every
-N evaluations, updating a per-metric residual correction (additive for dB and
-UI, multiplicative otherwise). Anchors are spent only on designs already close
-to passing, where accuracy matters. It is deliberately **not** a learned neural
-surrogate: a per-metric scalar is auditable, needs a handful of SPICE points,
-and cannot invent a design that does not exist.
+N valid evaluations, updating a per-metric residual correction (additive for dB
+and UI, multiplicative otherwise). Calibration and anchor counters persist
+across episodes — including when `--randomize-specs` changes the operating point
+— because the backend is retargeted in place rather than rebuilt. With multiple
+worker processes each worker keeps its own calibration; `progress.csv` logs the
+summed `design/hybrid_anchors` and mean `design/calibration_*` values. Anchors
+are spent only on designs already close to passing, where accuracy matters. It
+is deliberately **not** a learned neural surrogate: a per-metric scalar is
+auditable, needs a handful of SPICE points, and cannot invent a design that
+does not exist.
+
+### Resuming, replay buffers, and early stopping
+
+`--resume PATH` continues from a saved `model.zip` (or a run directory
+containing it). `--steps` then means **additional** steps for that stage, not a
+total. Each invocation writes to its own `--out` directory: use a fresh one per
+stage so the previous stage's logs and checkpoint are not overwritten.
+
+SAC's replay buffer is saved next to the model as `replay_buffer.pkl` and is
+loaded automatically when resuming. Use `--replay-buffer PATH` to point at a
+different file, `--no-replay-buffer` to start empty, and
+`--no-save-replay-buffer` to skip the sidecar. A loaded buffer must match the
+run's `--n-envs` and buffer size. The scripted expert seeding is skipped on
+resume. The previous stage's `best_design.json` is carried forward as the
+starting incumbent and only replaced by a better design. Hybrid calibration is
+in-process state and is re-learned during the new stage.
+
+Training also stops early on the current stage's episode outcomes:
+
+- **Target success rate** (default `--stop-success-rate 0.99`, i.e. 99%):
+  stops when the rolling success rate over the last `--stop-window 100`
+  episodes reaches the target, after at least `--stop-min-episodes` completed
+  episodes (default: the window size) and `--stop-min-steps` steps in this
+  invocation.
+- **Plateau** (default `--stop-plateau-steps 50000`): stops when the rolling
+  success rate has not improved by at least `--stop-plateau-min-delta 0.01`
+  for that many steps. Set `--stop-plateau-steps 0` to disable it. The alias
+  `--stop-patience` is accepted.
+
+Rates are fractions in `(0, 1]`; percentages in `(1, 100]` are also accepted.
+Target stopping is disabled with `--stop-success-rate 0` (or `None` in
+`TrainConfig`). The stop reason, rolling rate, per-stage timestep counts and
+aggregate `episode_failures` diagnostics are written to `training_summary.json`.
+
+Observation and goal-encoding changes alter the model input dimension. Models
+and replay-buffer transitions saved under an older observation layout cannot
+be loaded by the new code: start a fresh run (its replay buffer is built
+automatically and seeded with scripted expert transitions) rather than trying
+to resume the old checkpoint.
+
+```bash
+# stage 0: 50k fresh, with gradual widening from the easy curriculum
+python -m nebula train --backend hybrid --pdk ihp130 --randomize-specs \
+  --curriculum --curriculum-start-scale 0.35 --curriculum-warmup-steps 50000 \
+  --steps 50000 --n-envs 6 --out runs/exp_stage0
+
+# stage 1: +20k, continuing policy and replay buffer
+python -m nebula train --backend hybrid --pdk ihp130 --randomize-specs \
+  --resume runs/exp_stage0/model.zip --steps 20000 --n-envs 6 \
+  --stop-success-rate 0.99 --stop-window 100 --stop-plateau-steps 20000 \
+  --out runs/exp_stage1
+```
 
 ---
 

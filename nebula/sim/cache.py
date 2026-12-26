@@ -130,8 +130,20 @@ class CachedBackend:
         self.name = f"cached[{backend.name}]"
         self.ctx = backend.ctx
 
+    def _tag(self) -> str:
+        op = self.ctx.operating
+        op_key = "|".join(
+            f"{k}={float(v):.12g}" for k, v in sorted(op.to_dict().items()))
+        pdk = getattr(getattr(self.ctx, "pdk", None), "name", "")
+        extra = self.backend.cache_tag() if hasattr(self.backend, "cache_tag") else ""
+        return f"{self.backend.name}|{pdk}|{op_key}|{extra}"
+
+    def update_context(self, ctx) -> None:
+        self.ctx = ctx
+        self.backend.update_context(ctx)
+
     def evaluate(self, design: Design, corner: Corner) -> Metrics:
-        key = design_key(design, corner, self.backend.name)
+        key = design_key(design, corner, self._tag())
         hit = self.cache.get(key)
         if hit is not None:
             return hit
@@ -141,10 +153,11 @@ class CachedBackend:
 
     def evaluate_many(self, design: Design, corners: Iterable[Corner]) -> list[Metrics]:
         corners = list(corners)
+        tag = self._tag()
         out: list[Metrics | None] = [None] * len(corners)
         todo: list[int] = []
         for i, c in enumerate(corners):
-            key = design_key(design, c, self.backend.name)
+            key = design_key(design, c, tag)
             hit = self.cache.get(key)
             if hit is None:
                 todo.append(i)
@@ -153,7 +166,7 @@ class CachedBackend:
         if todo:
             fresh = self.backend.evaluate_many(design, [corners[i] for i in todo])
             for i, m in zip(todo, fresh, strict=False):
-                self.cache.put(design_key(design, corners[i], self.backend.name), m)
+                self.cache.put(design_key(design, corners[i], tag), m)
                 out[i] = m
         return [m for m in out if m is not None]
 

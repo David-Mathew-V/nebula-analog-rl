@@ -48,6 +48,39 @@ def test_sample_setpoints_stays_inside_the_tolerance_band():
             assert s.lo <= lo < hi <= s.hi
 
 
+def test_sample_setpoints_spread_narrows_around_centre():
+    sheet = pcie_gen2_ctle()
+    fixed = sheet.sample_setpoints(np.random.default_rng(0), spread=0.0)
+    tol = 0.05
+    p_lo, p_hi = 3.0 * (1 + tol), 12.0 * (1 - tol)
+    assert fixed["peaking_db"].setpoint == pytest.approx(0.5 * (p_lo + p_hi))
+    f_lo, f_hi = 1.25e9 * (1 + tol), 2.5e9 * (1 - tol)
+    assert fixed["fpeak"].setpoint == pytest.approx(np.sqrt(f_lo * f_hi))
+
+    narrow = sheet.sample_setpoints(np.random.default_rng(1), spread=0.2)
+    p_mid = 0.5 * (p_lo + p_hi)
+    p_half = 0.5 * (p_hi - p_lo) * 0.2
+    assert p_mid - p_half <= narrow["peaking_db"].setpoint <= p_mid + p_half
+    f_mid = 0.5 * (np.log(f_lo) + np.log(f_hi))
+    f_half = 0.5 * (np.log(f_hi) - np.log(f_lo)) * 0.2
+    log_f = np.log(narrow["fpeak"].setpoint)
+    assert f_mid - f_half <= log_f <= f_mid + f_half
+
+
+def test_setpoint_observation_reports_error_and_margin():
+    sheet = pcie_gen2_ctle().with_setpoints(
+        {"peaking_db": 7.5, "fpeak": 1.875e9}, rel_tol=0.05)
+    obs = sheet.setpoint_observation(
+        {"peaking_db": 7.5, "fpeak": 1.875e9 * 1.05})
+    assert obs == pytest.approx([0.0, 1.0, 1.0, 0.0])
+    far = sheet.setpoint_observation(
+        {"peaking_db": 7.5 * 1.5, "fpeak": 1.875e9 * 2.0})
+    assert far[0] == pytest.approx(4.0)  # clipped relative error
+    assert far[1] < 0.0 and far[3] < 0.0
+    # Range-only sheets keep a fixed-width neutral block.
+    assert pcie_gen2_ctle().setpoint_observation() == [0.0, 0.0, 0.0, 0.0]
+
+
 def test_setpoints_met_uses_nominal_metrics_and_tier():
     sheet = pcie_gen2_ctle().with_setpoints(
         {"peaking_db": 7.5, "fpeak": 1.875e9}, rel_tol=0.05)

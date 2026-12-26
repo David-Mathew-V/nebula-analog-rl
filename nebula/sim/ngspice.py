@@ -154,6 +154,12 @@ class NgspiceBackend(SimBackend):
             )
 
     # ------------------------------------------------------------------ #
+    def update_context(self, ctx: EvalContext) -> None:
+        self.ctx = ctx
+        # The fallback surrogate is tied to the previous use case; rebuild it
+        # lazily on the next missing measurement.
+        self._surrogate = None
+
     def _rundir(self, corner: Corner) -> Path:
         self._seq += 1
         d = self._root / f"run{self._seq:07d}_{corner.key}"
