@@ -330,6 +330,69 @@ def test_hybrid_anchor_schedule_counts_valid_evaluations(ctx):
     assert hb.n_anchors == 1
 
 
+def test_hybrid_anchor_margin_gates_spice_calls(ctx):
+    from nebula.metrics import Metrics
+    from nebula.sim.hybrid import HybridBackend
+
+    sheet = pcie_gen2_ctle()
+    passing = dict(peaking_db=7.5, fpeak=1.875e9, hd3_db=-40.0,
+                   noise_rms=0.8e-3, power=9e-3, area=1e-8,
+                   eye_h=0.55, eye_v=0.15, valid=True)
+
+    class Surrogate:
+        def __init__(self):
+            self.values = dict(passing)
+
+        def evaluate(self, design, corner, *, calibrate=True):
+            assert calibrate is False
+            return Metrics(**self.values)
+
+    class CountingSpice:
+        def __init__(self):
+            self.calls = 0
+
+        def evaluate(self, design, corner):
+            self.calls += 1
+            return Metrics(**passing)
+
+        def close(self):
+            return None
+
+    surrogate = Surrogate()
+    spice = CountingSpice()
+    hb = HybridBackend(ctx, spice_every=1, ema=0.5, anchor_margin=-0.15)
+    hb.surrogate = surrogate
+    hb.spice = spice
+    hb.update_sheet(sheet)
+    design = ctx.space.default()
+
+    # Far outside power spec (~ -0.97 margin): candidate checks happen but
+    # SPICE is not spent.
+    surrogate.values = dict(passing, power=1.0)
+    for _ in range(5):
+        hb.evaluate(design, Corner())
+    assert spice.calls == 0
+    assert hb.n_anchors == 0
+    assert hb.stats()["hybrid_anchor_checks"] == 5.0
+    assert hb.stats()["hybrid_anchor_skips"] == 5.0
+
+    # Just outside the 15 mW limit within the -0.15 margin: anchors.
+    surrogate.values = dict(passing, power=15.5e-3)
+    for _ in range(2):
+        hb.evaluate(design, Corner())
+    assert spice.calls == 2
+    assert hb.n_anchors == 2
+    assert hb.stats()["hybrid_anchors"] == 2.0
+    assert hb.stats()["hybrid_anchor_skips"] == 5.0
+
+    # Back to a bad design: gated out again.
+    surrogate.values = dict(passing, power=1.0)
+    hb.evaluate(design, Corner())
+    assert spice.calls == 2
+    assert hb.stats()["hybrid_anchor_checks"] == 8.0
+    assert hb.stats()["hybrid_anchor_skips"] == 6.0
+
+
 def test_hybrid_update_context_keeps_calibration_and_counts(ctx):
     from dataclasses import replace
 

@@ -85,6 +85,7 @@ class DesignEvaluator:
         self.ctx = ctx
         self.backend = CachedBackend(backend, cache) if cache is not None else backend
         self.raw_backend = backend
+        self.set_sheet(sheet)
         self.stage_index = max(0, ESCALATION.index(stage) if stage in ESCALATION else 0)
         self.successes_to_escalate = int(successes_to_escalate)
         self._success_run = 0
@@ -107,6 +108,13 @@ class DesignEvaluator:
     def set_stage(self, stage: str) -> None:
         self.stage_index = ESCALATION.index(stage)
         self._success_run = 0
+
+    def set_sheet(self, sheet: SpecSheet) -> None:
+        """Point the evaluator and backend at a new (possibly randomised) sheet."""
+        self.sheet = sheet
+        setter = getattr(self.raw_backend, "update_sheet", None)
+        if callable(setter):
+            setter(sheet)
 
     def update_context(self, ctx: EvalContext) -> None:
         """Retarget the backend in place, preserving calibration and caches."""

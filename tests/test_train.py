@@ -46,6 +46,14 @@ def test_resume_carries_model_replay_buffer_and_previous_best(tmp_path):
     rows = list(csv.DictReader((out0 / "logs" / "progress.csv").open()))
     assert any(row.get("design/steps") for row in rows)
     assert "design/episode_failure_total" in rows[0]
+    for i in range(2):
+        assert f"design/corner_stage_{i}" in rows[0]
+    assert "design/corner_stage_max" in rows[0]
+    assert "design/corner_stage_min" in rows[0]
+    assert "design/corner_stage_index" not in rows[0]
+    assert summary0["corner_stages"] == ["nominal", "nominal"]
+    assert summary0["corner_stage_indices"] == [0, 0]
+    assert summary0["corner_stage_history"]
 
     out1 = tmp_path / "stage1"
     # Resuming from a directory resolves model.zip and its replay_buffer.pkl.
@@ -77,6 +85,12 @@ def test_default_target_success_rate_is_99_percent():
     assert args.curriculum is False
     assert args.curriculum_start_scale == pytest.approx(0.35)
     assert args.curriculum_warmup_steps == 100_000
+    assert args.spice_every == 1000
+    assert args.anchor_margin == pytest.approx(-0.15)
+    explicit = build_parser().parse_args(
+        ["train", "--spice-every", "2000", "--anchor-margin", "-0.4"])
+    assert explicit.spice_every == 2000
+    assert explicit.anchor_margin == pytest.approx(-0.4)
 
 
 def test_curriculum_scale_schedule():
@@ -101,6 +115,13 @@ def test_training_logs_curriculum_scale(tmp_path):
     scales = [float(r["design/curriculum_scale"])
               for r in rows if r.get("design/curriculum_scale")]
     assert scales and min(scales) < 0.6 and max(scales) == pytest.approx(1.0)
+    summary = json.loads((out / "training_summary.json").read_text())
+    assert summary["scope_changes"] >= 1
+    assert any(e["reason"] == "curriculum_complete"
+               for e in summary["scope_change_events"])
+    assert summary["stop"]["scope_changes"] == summary["scope_changes"]
+    assert summary["scope_transition"] is None
+    assert summary["corner_stages"] == ["nominal", "nominal"]
 
 
 def test_stop_tracker_target_success_rate():
@@ -187,3 +208,239 @@ def test_plateau_can_be_disabled():
     for i in range(10):
         tracker.record_episode(False, i + 1)
     assert tracker.check(1_000_000) is None
+
+
+def test_stop_tracker_scope_reset_clears_window_and_requires_fresh_window():
+    tracker = StopTracker(target_success_rate=0.9, window=10, min_episodes=10,
+                          plateau_steps=0)
+    tracker.start(0)
+    for i in range(10):
+        tracker.record_episode(True, i + 1)
+    assert tracker.check(10).reason == "target_success_rate"
+
+    tracker.note_scope_change(
+        10, "corner_escalation",
+        {"workers": [{"worker": 0, "old": "nominal", "new": "fast"}]})
+    assert tracker.check(10) is None
+    assert tracker.rolling_success_rate is None
+    assert tracker.best_success_rate is None
+    assert tracker.completed_episodes == 10
+    assert tracker.episodes_since_scope_change == 0
+    assert tracker.scope_changes == 1
+    event = tracker.scope_change_events[-1]
+    assert event["timestep"] == 10
+    assert event["reason"] == "corner_escalation"
+    assert event["detail"]["workers"][0]["new"] == "fast"
+
+    for i in range(9):
+        tracker.record_episode(True, 11 + i)
+    assert tracker.check(20) is None  # only 9 fresh episodes at new scope
+    tracker.record_episode(True, 21)
+    decision = tracker.check(21)
+    assert decision is not None
+    assert decision.reason == "target_success_rate"
+    assert decision.details["scope_changes"] == 1
+    assert decision.details["completed_episodes"] == 20
+    assert decision.details["episodes_since_scope_change"] == 10
+    assert decision.details["scope_change_events"][-1]["reason"] == \
+        "corner_escalation"
+
+
+def test_stop_tracker_plateau_timer_restarts_after_scope_reset():
+    tracker = StopTracker(target_success_rate=0, window=10, min_episodes=10,
+                          plateau_steps=100, plateau_min_delta=0.01)
+    tracker.start(0)
+    for i in range(10):
+        tracker.record_episode(True, i + 1)
+    assert tracker.check(110).reason == "plateau"
+
+    tracker.note_scope_change(110, "corner_escalation", {})
+    assert tracker.check(210) is None  # old baseline and window are gone
+    for i in range(10):
+        tracker.record_episode(False, 111 + i)
+    assert tracker.best_success_rate == 0.0
+    assert tracker.check(219) is None
+    decision = tracker.check(220)
+    assert decision is not None
+    assert decision.reason == "plateau"
+    assert decision.details["steps_since_improvement"] == 100
+    assert decision.details["episodes_since_scope_change"] == 10
+
+
+def test_stop_tracker_curriculum_transition_suppresses_stopping():
+    tracker = StopTracker(target_success_rate=0.99, window=10, min_episodes=10,
+                          plateau_steps=100)
+    tracker.start(0)
+    tracker.set_scope_transition(
+        True, timestep=0, reason="curriculum_warmup",
+        detail={"warmup_steps": 100})
+    assert tracker.in_scope_transition
+    assert tracker.scope_transition["reason"] == "curriculum_warmup"
+    for i in range(10):
+        tracker.record_episode(True, i + 1)
+    assert tracker.check(10) is None
+    assert tracker.check(500) is None
+
+    tracker.set_scope_transition(
+        False, 100, detail={"scope": "curriculum", "scale": 1.0})
+    assert not tracker.in_scope_transition
+    assert tracker.scope_transition is None
+    assert tracker.scope_changes == 1
+    assert tracker.scope_change_events[-1]["reason"] == "curriculum_complete"
+    assert tracker.scope_change_events[-1]["timestep"] == 100
+    assert tracker.check(100) is None
+    for i in range(10):
+        tracker.record_episode(True, 101 + i)
+    decision = tracker.check(110)
+    assert decision is not None
+    assert decision.reason == "target_success_rate"
+    assert decision.details["scope_changes"] == 1
+    # Leaving transition when it was never active is a no-op.
+    tracker.start(0)
+    tracker.set_scope_transition(False, 10)
+    assert tracker.scope_changes == 0
+
+
+def test_stop_callback_resets_on_corner_escalation(tmp_path):
+    from types import SimpleNamespace
+
+    from nebula.train import _make_callbacks
+
+    out = tmp_path / "esc"
+    cfg = _cfg(out, n_envs=2, stop_success_rate=0.5, stop_window=2,
+               stop_min_episodes=2, stop_plateau_steps=0)
+    _, _, stop_cb = _make_callbacks(cfg, out)
+    stop_cb.model = SimpleNamespace(num_timesteps=0)
+    stop_cb._on_training_start()
+
+    # Two old-scope successes in the same step; one worker escalates. The
+    # episode is counted before the reset, but the old-scope window is cleared
+    # so target stopping cannot fire on the easier stage.
+    stop_cb.num_timesteps = 10
+    stop_cb.locals = {
+        "dones": [True, True],
+        "infos": [
+            {"is_success": True, "stage": "fast"},
+            {"is_success": True, "stage": "nominal"},
+        ],
+    }
+    assert stop_cb._on_step() is True
+    tracker = stop_cb.tracker
+    assert tracker.completed_episodes == 2
+    assert tracker.episodes_since_scope_change == 0
+    assert tracker.scope_changes == 1
+    assert tracker.rolling_success_rate is None
+    assert tracker.scope_change_events[0]["reason"] == "corner_escalation"
+    assert tracker.scope_change_events[0]["detail"]["workers"] == [
+        {"worker": 0, "old": "nominal", "new": "fast"}]
+
+    # Both workers escalating in one step counts as one scope change.
+    stop_cb.num_timesteps = 14
+    stop_cb.locals = {
+        "dones": [False, False],
+        "infos": [
+            {"is_success": False, "stage": "mc"},
+            {"is_success": False, "stage": "fast"},
+        ],
+    }
+    assert stop_cb._on_step() is True
+    assert tracker.scope_changes == 2
+    assert len(tracker.scope_change_events[-1]["detail"]["workers"]) == 2
+
+
+def test_stop_callback_curriculum_transition_conditions(tmp_path):
+    from types import SimpleNamespace
+
+    from nebula.train import _make_callbacks
+
+    out = tmp_path / "cur-stop"
+    env = EnvConfig(max_steps=2, warm_start_prob=0.0, best_start_prob=0.0,
+                    randomize_specs=True, sample_setpoints=True,
+                    curriculum=True, curriculum_start_scale=0.2)
+    cfg = _cfg(out, n_envs=2, stop_success_rate=0.5, stop_window=2,
+               stop_min_episodes=2, stop_plateau_steps=0,
+               curriculum_warmup_steps=10, env=env)
+    _, _, stop_cb = _make_callbacks(cfg, out)
+    stop_cb.model = SimpleNamespace(num_timesteps=0)
+    stop_cb._on_training_start()
+    assert stop_cb.tracker.in_scope_transition
+
+    stop_cb.num_timesteps = 5
+    stop_cb.locals = {
+        "dones": [True, True],
+        "infos": [
+            {"is_success": True, "stage": "nominal"},
+            {"is_success": True, "stage": "nominal"},
+        ],
+    }
+    assert stop_cb._on_step() is True  # target clamped while widening
+    assert stop_cb.tracker.scope_changes == 0
+
+    stop_cb.num_timesteps = 10
+    stop_cb.locals = {
+        "dones": [False, False],
+        "infos": [
+            {"is_success": False, "stage": "nominal"},
+            {"is_success": False, "stage": "nominal"},
+        ],
+    }
+    assert stop_cb._on_step() is True
+    assert not stop_cb.tracker.in_scope_transition
+    assert stop_cb.tracker.scope_changes == 1
+    assert stop_cb.tracker.scope_change_events[-1]["reason"] == \
+        "curriculum_complete"
+    assert stop_cb._on_step() is True
+    assert stop_cb.tracker.scope_changes == 1  # completion resets once
+
+    # Reaching full difficulty from the start is not a widening transition.
+    for start_scale, warmup in ((1.0, 10), (0.2, 0)):
+        env_done = EnvConfig(max_steps=2, warm_start_prob=0.0,
+                             best_start_prob=0.0, randomize_specs=True,
+                             sample_setpoints=True, curriculum=True,
+                             curriculum_start_scale=start_scale)
+        cfg_done = _cfg(tmp_path / f"done-{start_scale}-{warmup}", n_envs=2,
+                        stop_success_rate=0.5, stop_window=2,
+                        stop_min_episodes=2, stop_plateau_steps=0,
+                        curriculum_warmup_steps=warmup, env=env_done)
+        _, _, done_cb = _make_callbacks(cfg_done, tmp_path / "done")
+        done_cb.model = SimpleNamespace(num_timesteps=0)
+        done_cb._on_training_start()
+        assert not done_cb.tracker.in_scope_transition
+        done_cb.num_timesteps = 1
+        done_cb.locals = {
+            "dones": [True, True],
+            "infos": [
+                {"is_success": True, "stage": "nominal"},
+                {"is_success": True, "stage": "nominal"},
+            ],
+        }
+        assert done_cb._on_step() is False
+        assert done_cb.decision.reason == "target_success_rate"
+        assert done_cb.tracker.scope_changes == 0
+
+
+def test_training_interrupt_saves_artifacts_and_reraises(tmp_path, monkeypatch):
+    import signal
+
+    from stable_baselines3 import SAC
+
+    out = tmp_path / "interrupted"
+    handler_before = signal.getsignal(signal.SIGTERM)
+
+    def interrupt(self, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(SAC, "learn", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        train(_cfg(out))
+    assert signal.getsignal(signal.SIGTERM) == handler_before
+    assert (out / "model.zip").is_file()
+    assert (out / "replay_buffer.pkl").is_file()
+    summary = json.loads((out / "training_summary.json").read_text())
+    assert summary["stop_reason"] == "interrupted"
+    assert summary["stop"]["reason"] == "interrupted"
+    assert summary["stop"]["timestep"] == summary["end_timesteps"] == 0
+    assert summary["stop"]["stage_timesteps"] == 0
+    assert summary["scope_transition"] is None
+    assert summary["corner_stages"] == ["nominal", "nominal"]
+    assert summary["corner_stage_history"] == []

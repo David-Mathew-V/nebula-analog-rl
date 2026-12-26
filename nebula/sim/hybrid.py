@@ -20,6 +20,7 @@ import warnings
 from ..metrics import METRIC_KEYS, Metrics
 from ..params import Design
 from ..pdk import Corner
+from ..specs import SpecSheet
 from .base import EvalContext, SimBackend
 from .calibrate import CORRECTION_MODE, Calibration
 from .surrogate import SurrogateBackend
@@ -28,8 +29,9 @@ from .surrogate import SurrogateBackend
 class HybridBackend(SimBackend):
     name = "hybrid"
 
-    def __init__(self, ctx: EvalContext, spice_every: int = 250,
+    def __init__(self, ctx: EvalContext, spice_every: int = 1000,
                  ema: float = 0.25, anchor_margin: float = -0.15,
+                 sheet: SpecSheet | None = None,
                  calibration: Calibration | None = None, **spice_kwargs):
         super().__init__(ctx)
         self.calibration = calibration if calibration is not None else Calibration()
@@ -37,9 +39,12 @@ class HybridBackend(SimBackend):
         self.spice_every = int(spice_every)
         self.ema = float(ema)
         self.anchor_margin = float(anchor_margin)
+        self.sheet = sheet
         self.n_evals = 0
         self.n_valid_evals = 0
         self.n_anchors = 0
+        self.n_anchor_checks = 0
+        self.n_anchor_skips = 0
         self._valid_since_anchor = 0
         self.spice: SimBackend | None = None
         try:
@@ -57,6 +62,32 @@ class HybridBackend(SimBackend):
     def spice_available(self) -> bool:
         return self.spice is not None
 
+    def update_sheet(self, sheet: SpecSheet) -> None:
+        """Track the active spec sheet used to decide whether to anchor.
+
+        Anchors are reserved for designs close to passing the *current* sheet;
+        randomised training changes the sheet between episodes, so the gate
+        must follow it.
+        """
+        self.sheet = sheet
+
+    def _within_anchor_margin(self, raw: Metrics) -> bool:
+        """True when raw corrected surrogate metrics are near the spec."""
+        if self.sheet is None:
+            return True
+        worst_margin = float("inf")
+        for spec in self.sheet:
+            value = getattr(raw, spec.name, float("nan"))
+            if value == value:
+                if CORRECTION_MODE.get(spec.name) == "add":
+                    value = value + self.calibration.add.get(spec.name, 0.0)
+                else:
+                    value = value * self.calibration.mul.get(spec.name, 1.0)
+            worst_margin = min(worst_margin, spec.margin(value))
+        if worst_margin == float("inf"):
+            return True
+        return worst_margin >= self.anchor_margin
+
     # ------------------------------------------------------------------ #
     def evaluate(self, design: Design, corner: Corner) -> Metrics:
         # Calibration.update expects the *raw* surrogate prediction; feeding
@@ -71,7 +102,11 @@ class HybridBackend(SimBackend):
                 self._valid_since_anchor += 1
                 if self._valid_since_anchor >= self.spice_every:
                     self._valid_since_anchor = 0
-                    self._anchor(design, corner, raw)
+                    self.n_anchor_checks += 1
+                    if self._within_anchor_margin(raw):
+                        self._anchor(design, corner, raw)
+                    else:
+                        self.n_anchor_skips += 1
         m = self.calibration.apply(raw)
         m.extra["source"] = "surrogate"
         return m
@@ -103,6 +138,8 @@ class HybridBackend(SimBackend):
         """Anchor count and current per-metric calibration values for logging."""
         out: dict[str, float] = {
             "hybrid_anchors": float(self.n_anchors),
+            "hybrid_anchor_checks": float(self.n_anchor_checks),
+            "hybrid_anchor_skips": float(self.n_anchor_skips),
         }
         for k in METRIC_KEYS:
             if CORRECTION_MODE.get(k) == "add":

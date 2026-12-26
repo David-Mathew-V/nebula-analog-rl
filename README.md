@@ -699,6 +699,14 @@ consecutive successful episodes (8 by default) instead of trying to count
 successes per evaluation. Success terminates an episode immediately, which is
 why the earlier per-evaluation counter could effectively never fire.
 
+Per-worker corner stages are logged explicitly so escalation never has to be
+inferred from corner-simulation ratios: `progress.csv` carries
+`design/corner_stage_0` … `design/corner_stage_{n_envs-1}` (numeric:
+`0=nominal, 1=fast, 2=mc, 3=full`), plus `design/corner_stage_min` and
+`design/corner_stage_max`. `training_summary.json` records final per-worker
+stages in `corner_stages` / `corner_stage_indices` and the logged snapshots in
+`corner_stage_history`.
+
 **Reward** — four properties, each load-bearing:
 
 - *Bounded and normalised.* Weighted mean of per-spec margins clipped to
@@ -870,17 +878,28 @@ python -m nebula train --backend hybrid --steps 300000
 python -m nebula calibrate -n 30        # measure surrogate residuals first
 ```
 
-`hybrid` runs the surrogate in the inner loop and re-anchors against SPICE every
-N valid evaluations, updating a per-metric residual correction (additive for dB
-and UI, multiplicative otherwise). Calibration and anchor counters persist
-across episodes — including when `--randomize-specs` changes the operating point
-— because the backend is retargeted in place rather than rebuilt. With multiple
-worker processes each worker keeps its own calibration; `progress.csv` logs the
-summed `design/hybrid_anchors` and mean `design/calibration_*` values. Anchors
-are spent only on designs already close to passing, where accuracy matters. It
-is deliberately **not** a learned neural surrogate: a per-metric scalar is
-auditable, needs a handful of SPICE points, and cannot invent a design that
-does not exist.
+`hybrid` runs the surrogate in the inner loop and periodically re-anchors
+against SPICE, updating a per-metric residual correction (additive for dB and
+UI, multiplicative otherwise). Every `--spice-every` valid surrogate
+evaluations (default `1000`; `0` disables anchoring) the current design is a
+candidate, but SPICE is only spent when the corrected surrogate's worst
+normalised range margin is at least `--anchor-margin` (default `-0.15`; set
+`--anchor-margin -1` to effectively disable the quality gate). This keeps the
+slow ngspice call — ~1.2 s per corner, and a synchronous worker stall for the
+whole vector step — off far-from-passing designs where calibration would teach
+nothing. `progress.csv` logs `design/hybrid_anchor_checks`,
+`design/hybrid_anchor_skips` and `design/hybrid_anchors` summed across workers,
+plus mean `design/calibration_*` values. Calibration and anchor counters
+persist across episodes — including when `--randomize-specs` changes the
+operating point or the spec sheet — because the backend is retargeted in place
+rather than rebuilt. With multiple worker processes each worker keeps its own
+calibration. It is deliberately **not** a learned neural surrogate: a
+per-metric scalar is auditable, needs a handful of SPICE points, and cannot
+invent a design that does not exist.
+
+On a small CPU, cap BLAS threads in the environment workers to avoid
+oversubscribing the cores, e.g.
+`OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=2 python -m nebula train ...`.
 
 ### Resuming, replay buffers, and early stopping
 
@@ -910,10 +929,28 @@ Training also stops early on the current stage's episode outcomes:
   for that many steps. Set `--stop-plateau-steps 0` to disable it. The alias
   `--stop-patience` is accepted.
 
+Stopping is **scope aware**. When any worker escalates to a harder corner set
+(`nominal → fast → mc → full`), or when the curriculum finishes widening and
+reaches full difficulty, the rolling window and plateau baseline are cleared
+and a fresh `--stop-min-episodes` window is required at the new scope before
+target or plateau stopping can fire. While the curriculum is still widening,
+target and plateau stopping are suppressed entirely, so a high success rate on
+a narrow curriculum cannot end the run prematurely; one reset is recorded when
+it reaches `scale = 1.0`. Corner escalations in the same step count once.
+`training_summary.json` (and the `stop` block) records `scope_changes`,
+`scope_change_events` (timestep, reason, old/new stage or curriculum details),
+`episodes_since_scope_change` and `scope_transition`.
+
 Rates are fractions in `(0, 1]`; percentages in `(1, 100]` are also accepted.
 Target stopping is disabled with `--stop-success-rate 0` (or `None` in
 `TrainConfig`). The stop reason, rolling rate, per-stage timestep counts and
 aggregate `episode_failures` diagnostics are written to `training_summary.json`.
+
+`Ctrl-C` (SIGINT) and `SIGTERM` exit safely during training: the normal save
+path still runs, flushing `best_design.json` and writing `model.zip`,
+`replay_buffer.pkl` and `training_summary.json` (with
+`stop_reason: "interrupted"`), then the interrupt is re-raised so the CLI exits
+with code 130 and prints `interrupted`.
 
 Observation and goal-encoding changes alter the model input dimension. Models
 and replay-buffer transitions saved under an older observation layout cannot

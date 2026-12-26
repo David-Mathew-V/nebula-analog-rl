@@ -32,8 +32,11 @@ from __future__ import annotations
 
 import json
 import math
+import signal
+import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,6 +45,7 @@ import numpy as np
 
 from .analytic import analytic_design
 from .env import EnvConfig, EqualizerDesignEnv
+from .pdk import ESCALATION
 from .sim.base import EvalContext
 from .specs import SpecSheet, pcie_gen2_ctle
 
@@ -118,7 +122,11 @@ class StopTracker:
 
     Kept independent of Stable-Baselines3 so the stopping rules can be tested
     directly.  Episodes are counted from this training invocation only (a
-    resumed stage starts with a fresh window).
+    resumed stage starts with a fresh window).  A scope increase -- corner
+    escalation or the curriculum reaching full difficulty -- clears the
+    rolling window and restarts the plateau baseline; a fresh ``min_episodes``
+    window is required at the new scope before target or plateau stopping can
+    fire again.
     """
 
     def __init__(self, *, target_success_rate: float | None = 0.99,
@@ -150,15 +158,23 @@ class StopTracker:
         self._window: deque[float] = deque(maxlen=self.window)
         self._start_timestep: int | None = None
         self.completed_episodes = 0
+        self._episodes_since_scope = 0
         self.best_success_rate: float | None = None
         self._last_improvement_step: int | None = None
+        self.scope_changes = 0
+        self.scope_change_events: list[dict[str, Any]] = []
+        self._scope_transition: dict[str, Any] | None = None
 
     def start(self, timestep: int) -> None:
         self._start_timestep = int(timestep)
         self._window.clear()
         self.completed_episodes = 0
+        self._episodes_since_scope = 0
         self.best_success_rate = None
         self._last_improvement_step = None
+        self.scope_changes = 0
+        self.scope_change_events = []
+        self._scope_transition = None
 
     @property
     def rolling_success_rate(self) -> float | None:
@@ -166,10 +182,63 @@ class StopTracker:
             return None
         return float(sum(self._window) / len(self._window))
 
+    @property
+    def episodes_since_scope_change(self) -> int:
+        return self._episodes_since_scope
+
+    @property
+    def in_scope_transition(self) -> bool:
+        return self._scope_transition is not None
+
+    @property
+    def scope_transition(self) -> dict[str, Any] | None:
+        if self._scope_transition is None:
+            return None
+        return {
+            "reason": self._scope_transition["reason"],
+            "detail": dict(self._scope_transition.get("detail") or {}),
+        }
+
+    def set_scope_transition(self, active: bool, timestep: int = 0, *,
+                             reason: str = "curriculum_warmup",
+                             detail: Any = None) -> None:
+        """Suppress stopping while scope is actively widening.
+
+        Entering transition is idempotent.  Leaving it after having been
+        active performs one scope reset (reason ``curriculum_complete``).
+        """
+        if active:
+            if self._scope_transition is None:
+                self._scope_transition = {
+                    "reason": str(reason),
+                    "detail": dict(detail) if isinstance(detail, dict)
+                    else ({} if detail is None else {"detail": detail}),
+                }
+            return
+        was_active = self._scope_transition is not None
+        self._scope_transition = None
+        if was_active:
+            self.note_scope_change(timestep, "curriculum_complete", detail)
+
+    def note_scope_change(self, timestep: int, reason: str,
+                          detail: Any = None) -> None:
+        """Record a difficulty/scope increase and restart the stop windows."""
+        self._window.clear()
+        self.best_success_rate = None
+        self._last_improvement_step = None
+        self._episodes_since_scope = 0
+        self.scope_changes += 1
+        self.scope_change_events.append({
+            "timestep": int(timestep),
+            "reason": str(reason),
+            "detail": detail if detail is not None else {},
+        })
+
     def record_episode(self, success: bool, timestep: int) -> None:
         self._window.append(1.0 if success else 0.0)
         self.completed_episodes += 1
-        if self.completed_episodes < self.min_episodes:
+        self._episodes_since_scope += 1
+        if self._episodes_since_scope < self.min_episodes:
             return
         rate = self.rolling_success_rate
         assert rate is not None
@@ -178,29 +247,45 @@ class StopTracker:
             self.best_success_rate = rate
             self._last_improvement_step = int(timestep)
 
-    def check(self, timestep: int) -> StopDecision | None:
+    def details(self, timestep: int,
+                start_timestep: int | None = None) -> dict[str, Any]:
+        """Snapshot of the stopping state, shared by stop reasons/summary."""
         if self._start_timestep is None:
             self._start_timestep = 0
         timestep = int(timestep)
-        stage_steps = timestep - self._start_timestep
-        rate = self.rolling_success_rate
-        if (rate is None
-                or self.completed_episodes < self.min_episodes
-                or stage_steps < self.min_steps):
-            return None
-        details: dict[str, Any] = {
+        base = (self._start_timestep if start_timestep is None
+                else int(start_timestep))
+        return {
             "timestep": timestep,
-            "stage_timesteps": stage_steps,
-            "rolling_success_rate": rate,
+            "stage_timesteps": timestep - base,
+            "rolling_success_rate": self.rolling_success_rate,
             "best_rolling_success_rate": self.best_success_rate,
             "completed_episodes": self.completed_episodes,
+            "episodes_since_scope_change": self._episodes_since_scope,
             "window": len(self._window),
             "target_success_rate": self.target_success_rate,
             "plateau_steps": self.plateau_steps,
             "steps_since_improvement": (
                 None if self._last_improvement_step is None
                 else timestep - self._last_improvement_step),
+            "scope_changes": self.scope_changes,
+            "scope_change_events": [dict(e) for e in self.scope_change_events],
+            "scope_transition": self.scope_transition,
         }
+
+    def check(self, timestep: int) -> StopDecision | None:
+        if self._start_timestep is None:
+            self._start_timestep = 0
+        if self._scope_transition is not None:
+            return None
+        timestep = int(timestep)
+        stage_steps = timestep - self._start_timestep
+        rate = self.rolling_success_rate
+        if (rate is None
+                or self._episodes_since_scope < self.min_episodes
+                or stage_steps < self.min_steps):
+            return None
+        details = self.details(timestep, start_timestep=self._start_timestep)
         if (self.target_success_rate is not None
                 and rate >= self.target_success_rate):
             return StopDecision("target_success_rate", details)
@@ -376,6 +461,11 @@ def _make_callbacks(cfg: TrainConfig, outdir: Path,
             self.best_design: dict | None = None
             self.best_metrics: dict | None = None
             self.best_timestep = 0
+            self.stage_history: list[dict[str, Any]] = []
+            # Last successful per-worker ``stats()`` snapshot, used for the
+            # summary if training is interrupted mid-step (when querying the
+            # workers again could desync the vec-env pipe).
+            self.last_env_stats: list[dict[str, Any]] = []
             if initial_best:
                 self.best_score = float(initial_best.get("score", -np.inf))
                 self.best_design = initial_best.get("design")
@@ -422,12 +512,16 @@ def _make_callbacks(cfg: TrainConfig, outdir: Path,
                     except Exception:
                         all_stats = []
                     if all_stats:
+                        self.last_env_stats = [
+                            dict(s) for s in all_stats if isinstance(s, dict)]
                         stats = dict(all_stats[0])
-                        # Each worker has its own hybrid calibration state: sum
-                        # anchor counts across workers and average calibration
-                        # metrics across workers.
+                        stats.pop("corner_stage", None)
+                        stats.pop("corner_stage_index", None)
+                        # Each worker has its own hybrid calibration and corner
+                        # stage: sum anchor counters across workers, average
+                        # calibration metrics, and log every worker's stage.
                         for k in list(stats):
-                            if k == "hybrid_anchors":
+                            if k.startswith("hybrid_"):
                                 stats[k] = sum(
                                     float(s.get(k, 0.0)) for s in all_stats)
                             elif k.startswith("calibration_"):
@@ -442,6 +536,27 @@ def _make_callbacks(cfg: TrainConfig, outdir: Path,
                         for k in failure_keys:
                             stats[k] = sum(
                                 float(s.get(k, 0.0)) for s in all_stats)
+                        stage_indices = [
+                            int(s.get("corner_stage_index", 0))
+                            for s in all_stats
+                        ]
+                        stage_names = [
+                            str(s.get("corner_stage")
+                                or (ESCALATION[idx]
+                                    if 0 <= idx < len(ESCALATION) else ""))
+                            for s, idx in zip(all_stats, stage_indices,
+                                              strict=False)
+                        ]
+                        for i, idx in enumerate(stage_indices):
+                            stats[f"corner_stage_{i}"] = float(idx)
+                        if stage_indices:
+                            stats["corner_stage_max"] = float(max(stage_indices))
+                            stats["corner_stage_min"] = float(min(stage_indices))
+                        self.stage_history.append({
+                            "timestep": int(self.num_timesteps),
+                            "indices": stage_indices,
+                            "stages": stage_names,
+                        })
                     for k, v in stats.items():
                         if isinstance(v, (int, float)):
                             self.logger.record(f"design/{k}", v)
@@ -496,20 +611,93 @@ def _make_callbacks(cfg: TrainConfig, outdir: Path,
                 plateau_min_delta=cfg.stop_plateau_min_delta,
             )
             self.decision: StopDecision | None = None
+            self._initial_stage = (
+                ESCALATION.index(cfg.env.corner_stage)
+                if cfg.env.corner_stage in ESCALATION else 0)
+            self._stages = [self._initial_stage] * max(1, int(cfg.n_envs))
+            self._curriculum_start = 0
+            self._curriculum_start_scale = float(np.clip(
+                cfg.env.curriculum_start_scale, 0.0, 1.0))
+            self._curriculum_transition = bool(
+                cfg.env.curriculum and cfg.curriculum_warmup_steps > 0
+                and self._curriculum_start_scale < 1.0)
+            self._curriculum_completed = False
+
+        @property
+        def worker_stage_indices(self) -> list[int]:
+            return list(self._stages)
+
+        @property
+        def worker_stages(self) -> list[str]:
+            return [
+                ESCALATION[idx] if 0 <= idx < len(ESCALATION) else "nominal"
+                for idx in self._stages
+            ]
 
         def _on_training_start(self) -> None:
-            self.tracker.start(int(self.model.num_timesteps))
+            self._curriculum_start = int(self.model.num_timesteps)
+            self.tracker.start(self._curriculum_start)
+            self._stages = [self._initial_stage] * max(1, int(cfg.n_envs))
+            self._curriculum_completed = False
+            if self._curriculum_transition:
+                self.tracker.set_scope_transition(
+                    True, timestep=self._curriculum_start,
+                    reason="curriculum_warmup",
+                    detail={
+                        "scope": "curriculum",
+                        "start_scale": self._curriculum_start_scale,
+                        "warmup_steps": int(cfg.curriculum_warmup_steps),
+                    })
 
         def _on_step(self) -> bool:
             dones = self.locals.get("dones")
             infos = self.locals.get("infos", [])
+            timestep = int(self.num_timesteps)
+            # Record ended episodes before any scope reset: the episode that
+            # triggered an escalation belonged to the old, easier scope.
             if dones is not None:
                 for done, info in zip(dones, infos, strict=False):
                     if done:
                         self.tracker.record_episode(
-                            bool(info.get("is_success", False)),
-                            int(self.num_timesteps))
-            decision = self.tracker.check(int(self.num_timesteps))
+                            bool(info.get("is_success", False)), timestep)
+            changes: list[dict[str, Any]] = []
+            for i, info in enumerate(infos):
+                stage = info.get("stage")
+                if stage is None:
+                    continue
+                if i >= len(self._stages):
+                    self._stages.extend(
+                        [self._initial_stage] * (i + 1 - len(self._stages)))
+                try:
+                    idx = ESCALATION.index(stage)
+                except ValueError:
+                    continue
+                prev = self._stages[i]
+                if idx > prev:
+                    changes.append(
+                        {"worker": i, "old": ESCALATION[prev], "new": stage})
+                    self._stages[i] = idx
+                elif idx < prev:
+                    self._stages[i] = idx
+            if changes:
+                self.tracker.note_scope_change(
+                    timestep, "corner_escalation", {"workers": changes})
+            if (self._curriculum_transition
+                    and not self._curriculum_completed):
+                elapsed = max(0, timestep - self._curriculum_start)
+                scale = curriculum_scale_at(
+                    self._curriculum_start_scale, elapsed,
+                    cfg.curriculum_warmup_steps)
+                if scale >= 1.0:
+                    self._curriculum_completed = True
+                    self.tracker.set_scope_transition(
+                        False, timestep,
+                        detail={
+                            "scope": "curriculum",
+                            "scale": 1.0,
+                            "start_timestep": self._curriculum_start,
+                        })
+            decision = self.tracker.check(timestep)
             if decision is not None:
                 self.decision = decision
                 print(f"[nebula] early stop ({decision.reason}) at timestep "
@@ -533,6 +721,28 @@ def _make_callbacks(cfg: TrainConfig, outdir: Path,
 
 
 # --------------------------------------------------------------------------- #
+@contextmanager
+def _sigterm_as_interrupt():
+    """Translate SIGTERM into KeyboardInterrupt so the save path runs.
+
+    Only installed in the main thread; the previous handler is restored even
+    if training raises for another reason.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _raise_interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _raise_interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def train(cfg: TrainConfig | None = None, sheet: SpecSheet | None = None,
           ctx: EvalContext | None = None):
     """Train an agent and return ``(model, outdir)``."""
@@ -639,22 +849,31 @@ def train(cfg: TrainConfig | None = None, sheet: SpecSheet | None = None,
         callbacks, design_logger, stop_cb = _make_callbacks(
             cfg, outdir, previous_best)
         start_timesteps = int(model.num_timesteps)
-        model.learn(total_timesteps=cfg.total_timesteps,
-                    callback=callbacks, progress_bar=False,
-                    reset_num_timesteps=cfg.resume is None)
+        interrupted = False
+        with _sigterm_as_interrupt():
+            try:
+                model.learn(total_timesteps=cfg.total_timesteps,
+                            callback=callbacks, progress_bar=False,
+                            reset_num_timesteps=cfg.resume is None)
+            except KeyboardInterrupt:
+                interrupted = True
         end_timesteps = int(model.num_timesteps)
         design_logger.flush()
 
-        stop_info = (stop_cb.decision.to_dict() if stop_cb.decision is not None
-                     else {"reason": "max_timesteps",
-                           "timestep": end_timesteps,
-                           "stage_timesteps": end_timesteps - start_timesteps,
-                           "rolling_success_rate":
-                               stop_cb.tracker.rolling_success_rate,
-                           "best_rolling_success_rate":
-                               stop_cb.tracker.best_success_rate,
-                           "completed_episodes":
-                               stop_cb.tracker.completed_episodes})
+        if interrupted:
+            stop_info = {
+                "reason": "interrupted",
+                **stop_cb.tracker.details(
+                    end_timesteps, start_timestep=start_timesteps),
+            }
+        elif stop_cb.decision is not None:
+            stop_info = stop_cb.decision.to_dict()
+        else:
+            stop_info = {
+                "reason": "max_timesteps",
+                **stop_cb.tracker.details(
+                    end_timesteps, start_timestep=start_timesteps),
+            }
         model.save(str(outdir / "model"))
         replay_saved: Path | None = None
         if (cfg.save_replay_buffer and algo == "sac"
@@ -665,17 +884,35 @@ def train(cfg: TrainConfig | None = None, sheet: SpecSheet | None = None,
             print(f"[nebula] saved replay buffer to {replay_saved} "
                   f"({n_transitions} transitions)")
         failure_totals: dict[str, int] = {}
-        try:
-            all_stats = venv.env_method("stats")
-        except Exception:
-            all_stats = []
+        final_stages: list[str] = []
+        final_stage_indices: list[int] = []
+        if interrupted:
+            # A KeyboardInterrupt during SubprocVecEnv.step_wait can leave the
+            # worker pipes mid-exchange; querying env_method() here would read
+            # a stale step payload.  Use the last complete snapshot and the
+            # stages already tracked from per-step infos instead.
+            all_stats = list(design_logger.last_env_stats)
+        else:
+            try:
+                all_stats = venv.env_method("stats")
+            except Exception:
+                all_stats = []
         for env_stats in all_stats:
+            if not isinstance(env_stats, dict):
+                continue
+            if "corner_stage" in env_stats:
+                final_stages.append(str(env_stats["corner_stage"]))
+                final_stage_indices.append(
+                    int(env_stats.get("corner_stage_index", 0)))
             for k, v in env_stats.items():
                 if (k.startswith("episode_failure_")
                         and isinstance(v, (int, float))):
                     key = k.removeprefix("episode_failure_")
                     failure_totals[key] = (
                         failure_totals.get(key, 0) + int(v))
+        if interrupted or not final_stages:
+            final_stages = stop_cb.worker_stages
+            final_stage_indices = stop_cb.worker_stage_indices
         summary = {
             "resumed_from": (str(resume_model_path) if resume_model_path
                              else None),
@@ -691,14 +928,30 @@ def train(cfg: TrainConfig | None = None, sheet: SpecSheet | None = None,
             "rolling_success_rate": stop_cb.tracker.rolling_success_rate,
             "best_rolling_success_rate": stop_cb.tracker.best_success_rate,
             "completed_episodes": stop_cb.tracker.completed_episodes,
+            "episodes_since_scope_change":
+                stop_cb.tracker.episodes_since_scope_change,
+            "scope_changes": stop_cb.tracker.scope_changes,
+            "scope_change_events": [
+                dict(e) for e in stop_cb.tracker.scope_change_events
+            ],
+            "scope_transition": stop_cb.tracker.scope_transition,
+            "corner_stages": final_stages,
+            "corner_stage_indices": final_stage_indices,
+            "corner_stage_history": design_logger.stage_history,
             "episode_failures": failure_totals,
         }
         (outdir / "training_summary.json").write_text(
             json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"[nebula] training complete -> {outdir} "
-              f"(stop reason: {stop_info.get('reason')})")
+        if interrupted:
+            print(f"[nebula] interrupted at timestep {end_timesteps}; "
+                  f"saved artifacts -> {outdir}")
+        else:
+            print(f"[nebula] training complete -> {outdir} "
+                  f"(stop reason: {stop_info.get('reason')})")
     finally:
         venv.close()
+    if interrupted:
+        raise KeyboardInterrupt
     return model, outdir
 
 

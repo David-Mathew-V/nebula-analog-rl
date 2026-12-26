@@ -109,6 +109,8 @@ def test_stats_report_simulation_accounting(env):
     s = env.stats()
     assert s["design_evals"] >= 5
     assert s["corner_sims"] >= 1
+    assert s["corner_stage"] == "nominal"
+    assert s["corner_stage_index"] == 0
     # identical designs must hit the cache rather than re-simulate
     assert s["cache_hits"] >= 3
 
@@ -344,5 +346,22 @@ def test_randomised_operating_points_keep_the_hybrid_backend():
     assert env.evaluator.raw_backend is be
     assert be.ctx is env.ctx
     assert be.surrogate.ctx is env.ctx
+    assert be.sheet is env.sheet
     assert be.calibration.add["peaking_db"] == -1.25
     env.close()
+
+
+def test_hybrid_env_wires_anchor_controls():
+    from nebula.env import EnvConfig, EqualizerDesignEnv
+
+    env = EqualizerDesignEnv(
+        config=EnvConfig(max_steps=2, spice_every=777, anchor_margin=-0.4),
+        backend="hybrid", seed=0)
+    try:
+        be = env.evaluator.raw_backend
+        assert be.spice_every == 777
+        assert be.anchor_margin == pytest.approx(-0.4)
+        env.reset(seed=0)
+        assert be.sheet is env.sheet
+    finally:
+        env.close()

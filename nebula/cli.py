@@ -346,7 +346,9 @@ def cmd_train(args) -> int:
                       sample_setpoints=not args.no_setpoints,
                       setpoint_tol=args.setpoint_tol,
                       curriculum=args.curriculum,
-                      curriculum_start_scale=args.curriculum_start_scale),
+                      curriculum_start_scale=args.curriculum_start_scale,
+                      spice_every=args.spice_every,
+                      anchor_margin=args.anchor_margin),
     )
     train(cfg, sheet, ctx)
     return 0
@@ -567,6 +569,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="do not load a saved replay buffer when resuming")
     s.add_argument("--no-save-replay-buffer", action="store_true",
                    help="do not save replay_buffer.pkl next to the model")
+    s.add_argument("--spice-every", type=int, default=1000,
+                   help="hybrid backend: attempt a SPICE anchor every N valid "
+                        "surrogate evaluations after the quality gate "
+                        "(default 1000; 0 disables anchoring)")
+    s.add_argument("--anchor-margin", type=float, default=-0.15,
+                   help="hybrid backend: only anchor when the corrected "
+                        "surrogate's worst normalised range margin is at least "
+                        "this value (default -0.15; <= -1 disables the gate)")
     s.add_argument("--stop-success-rate", type=float, default=0.99,
                    help="stop at this rolling success rate (fraction or "
                         "percentage; default 0.99 = 99%%; 0 disables)")

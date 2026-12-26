@@ -77,6 +77,12 @@ class EnvConfig:
     #: hit an *arbitrary* target inside the range, not the range midpoint.
     sample_setpoints: bool = True
     setpoint_tol: float = 0.05
+    #: Hybrid backend: attempt a SPICE anchor every N valid surrogate evals.
+    spice_every: int = 1000
+    #: Hybrid backend: anchor only when the corrected surrogate's worst
+    #: normalised range margin is at least this value.  Values <= -1
+    #: effectively disable the quality gate.
+    anchor_margin: float = -0.15
     corner_stage: str = "nominal"
     escalate: bool = True
     successes_to_escalate: int = 8
@@ -123,6 +129,9 @@ class EqualizerDesignEnv(Env):
 
         self._backend_name = backend
         self._backend_kwargs = dict(backend_kwargs or {})
+        if self._backend_name.lower() == "hybrid":
+            self._backend_kwargs.setdefault("spice_every", self.cfg.spice_every)
+            self._backend_kwargs.setdefault("anchor_margin", self.cfg.anchor_margin)
         self._backend = make_backend(backend, self.ctx, **self._backend_kwargs)
         self.evaluator = DesignEvaluator(
             self._backend, self.sheet, self.ctx,
@@ -272,7 +281,7 @@ class EqualizerDesignEnv(Env):
         hybrid calibration, anchor counters and the cache survive across
         episodes.
         """
-        self.evaluator.sheet = sheet
+        self.evaluator.set_sheet(sheet)
         op = sheet.operating
         if op == self.ctx.operating:
             return
@@ -443,7 +452,9 @@ class EqualizerDesignEnv(Env):
         s.update({"episodes": self.episode_count, "steps": self.total_steps,
                   "successes": self.success_count,
                   "success_rate": self.success_count / max(self.episode_count, 1),
-                  "curriculum_scale": self._difficulty_scale()})
+                  "curriculum_scale": self._difficulty_scale(),
+                  "corner_stage": self.evaluator.stage,
+                  "corner_stage_index": self.evaluator.stage_index})
         s.update({f"episode_failure_{k}": float(v)
                   for k, v in self.episode_failures.items()})
         backend = getattr(self.evaluator, "raw_backend", self.evaluator.backend)
